@@ -1,0 +1,27 @@
+﻿table,RLS,policies,USING,WITH CHECK,roles,notes
+clinics,ENABLE (migration+script),clinic_isolation,see migration/script,see migration/script,clinicflow_app,"clinic_membership based; migration also has platform_admin path in some forms; need to compare"
+clinic_branches,ENABLE,branch_isolation,clinic_id = app.current_clinic_id() AND NOT NULL,clinic_id = app.current_clinic_id() AND NOT NULL,clinicflow_app,fail-closed
+clinic_counters,ENABLE,counter_isolation,clinic_id = app.current_clinic_id() AND NOT NULL,clinic_id = app.current_clinic_id() AND NOT NULL,clinicflow_app,fail-closed
+clinic_memberships,ENABLE,membership_isolation,(user_id = app.current_user_id()) OR (clinic_id = app.current_clinic_id() AND NOT NULL),(user_id = app.current_user_id()) OR clinic_id = app.current_clinic_id(),clinicflow_app,
+clinic_settings,ENABLE,settings_isolation,clinic_id = app.current_clinic_id() AND NOT NULL,clinic_id = app.current_clinic_id() AND NOT NULL,clinicflow_app,fail-closed
+doctors,ENABLE,doctor_isolation,clinic_id = app.current_clinic_id() AND NOT NULL,clinic_id = app.current_clinic_id() AND NOT NULL,clinicflow_app,fail-closed
+patients,ENABLE,patient_isolation,clinic_id = app.current_clinic_id() AND NOT NULL,clinic_id = app.current_clinic_id() AND NOT NULL,clinicflow_app,fail-closed
+services,ENABLE,service_isolation,clinic_id = app.current_clinic_id() AND NOT NULL,clinic_id = app.current_clinic_id() AND NOT NULL,clinicflow_app,fail-closed
+doctor_schedules,ENABLE,schedule_isolation,clinic_id = app.current_clinic_id() AND NOT NULL,clinic_id = app.current_clinic_id() AND NOT NULL,clinicflow_app,fail-closed
+doctor_services,ENABLE,doctor_service_isolation,clinic_id = app.current_clinic_id() AND NOT NULL,clinic_id = app.current_clinic_id() AND NOT NULL,clinicflow_app,fail-closed
+schedule_exceptions,ENABLE,exception_isolation,clinic_id = app.current_clinic_id() AND NOT NULL,clinic_id = app.current_clinic_id() AND NOT NULL,clinicflow_app,fail-closed
+appointments,ENABLE,appointment_isolation,clinic_id = app.current_clinic_id() AND NOT NULL,clinic_id = app.current_clinic_id() AND NOT NULL,clinicflow_app,fail-closed
+appointment_status_history,ENABLE,history_isolation,clinic_id = app.current_clinic_id() AND NOT NULL,clinic_id = app.current_clinic_id() AND NOT NULL,clinicflow_app,fail-closed
+invoices,ENABLE,invoice_isolation,clinic_id = app.current_clinic_id() AND NOT NULL,clinic_id = app.current_clinic_id() AND NOT NULL,clinicflow_app,fail-closed
+invoice_items,ENABLE,invoice_item_isolation,clinic_id = app.current_clinic_id() AND NOT NULL,clinic_id = app.current_clinic_id() AND NOT NULL,clinicflow_app,fail-closed
+payments,ENABLE,payment_isolation,clinic_id = app.current_clinic_id() AND NOT NULL,clinic_id = app.current_clinic_id() AND NOT NULL,clinicflow_app,fail-closed
+refunds,ENABLE,refund_isolation,clinic_id = app.current_clinic_id() AND NOT NULL,clinic_id = app.current_clinic_id() AND NOT NULL,clinicflow_app,fail-closed
+queue_entries,ENABLE,queue_isolation,clinic_id = app.current_clinic_id() AND NOT NULL,clinic_id = app.current_clinic_id() AND NOT NULL,clinicflow_app,fail-closed
+notification_outbox,ENABLE,outbox_isolation,clinic_id = app.current_clinic_id() AND NOT NULL,clinic_id = app.current_clinic_id() AND NOT NULL,clinicflow_app,fail-closed
+notifications,ENABLE,notification_isolation,(user_id = app.current_user_id()) OR (clinic_id = app.current_clinic_id() AND NOT NULL),(user_id = app.current_user_id()) OR clinic_id = app.current_clinic_id(),clinicflow_app,
+users,ENABLE,users_read_self (SELECT); users_update_self (UPDATE),users_read_self: id = app.current_user_id() AND NOT NULL; users_update_self USING same,id = app.current_user_id(),clinicflow_app,no unrestricted select_all (removed)
+auth_sessions,ENABLE,session_isolation,user_id = app.current_user_id() AND NOT NULL,user_id = app.current_user_id(),clinicflow_app,fail-closed
+auth_tokens,ENABLE,token_isolation,user_id = app.current_user_id() AND NOT NULL,user_id = app.current_user_id(),clinicflow_app,fail-closed
+audit_logs,ENABLE,audit_isolation,(clinic_id = app.current_clinic_id() AND NOT NULL) OR (user_id = app.current_user_id() AND NOT NULL AND EXISTS platform_admins),clinic_id = app.current_clinic_id() OR (user_id = app.current_user_id() AND EXISTS platform_admins),clinicflow_app,has platform admin branch (recursive check exists in policy)
+platform_admins,ENABLE,platform_admin_isolation,user_id = app.current_user_id() AND NOT NULL,user_id = app.current_user_id(),clinicflow_app,avoids recursive query per migration comment
+idempotency_keys,ENABLE,idempotency_scope,(scope LIKE 'user:%' AND scope = 'user:'||app.current_user_id()::text) OR (scope LIKE 'clinic:%' AND scope = 'clinic:'||app.current_clinic_id()::text) OR scope='global',same,clinicflow_app,scope-based
