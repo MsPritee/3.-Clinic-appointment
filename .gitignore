@@ -11,6 +11,10 @@ htmlcov/
 
 # Node
 node_modules/
+
+frontend/node_modules
+backend/.env
+
 dist/
 .vite/
 coverage/
