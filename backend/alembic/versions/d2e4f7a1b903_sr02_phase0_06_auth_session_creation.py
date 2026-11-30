@@ -232,9 +232,7 @@ def _verify_downgrade() -> None:
 def upgrade() -> None:
     op.execute(CREATE_SESSION_FUNCTION)
 
-    op.execute(
-        f"ALTER FUNCTION {SESSION_FUNCTION} OWNER TO {DEFINER};"
-    )
+    op.execute(f"ALTER FUNCTION {SESSION_FUNCTION} OWNER TO {DEFINER};")
     op.execute(f"REVOKE ALL ON FUNCTION {SESSION_FUNCTION} FROM PUBLIC;")
     op.execute(f"GRANT EXECUTE ON FUNCTION {SESSION_FUNCTION} TO {AUTH_ROLE};")
     op.execute(f"REVOKE EXECUTE ON FUNCTION {SESSION_FUNCTION} FROM {APP_ROLE};")
@@ -245,7 +243,12 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    op.execute(f"REVOKE EXECUTE ON FUNCTION {SESSION_FUNCTION} FROM {AUTH_ROLE};")
+    op.execute(
+        "DO $$ BEGIN IF EXISTS (SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace "
+        "WHERE n.nspname='app' AND p.proname='auth_create_session') THEN "
+        "REVOKE EXECUTE ON FUNCTION app.auth_create_session(uuid, text, timestamptz, text, text) FROM clinicflow_auth; "
+        "END IF; END $$;"
+    )
     op.execute(f"DROP FUNCTION IF EXISTS {SESSION_FUNCTION};")
     op.execute(f"GRANT INSERT, UPDATE ON {SESSION_TABLE} TO {APP_ROLE};")
 

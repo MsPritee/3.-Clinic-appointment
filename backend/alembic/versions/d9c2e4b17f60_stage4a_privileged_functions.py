@@ -675,6 +675,27 @@ def upgrade() -> None:
         f"ON notification_outbox TO {DEFINER};"
     )
 
+    # IR-08 / design §14.4-§14.5 (F22 write set): the definer is the only writer
+    # for public booking. Grants are column-scoped and least-privilege only.
+    op.execute(
+        f"GRANT SELECT (id, clinic_id, patient_number, full_name, phone, email, is_active, "
+        f"created_at), INSERT (id, clinic_id, patient_number, full_name, phone, email, is_active, "
+        f"created_at) ON patients TO {DEFINER};"
+    )
+    op.execute(
+        f"GRANT SELECT (clinic_id, doctor_id, occupied_start_at, occupied_end_at, status, source) "
+        f"ON appointments TO {DEFINER};"
+    )
+    op.execute(
+        f"GRANT INSERT (id, clinic_id, branch_id, patient_id, doctor_id, service_id, reference, "
+        f"start_at, end_at, occupied_start_at, occupied_end_at, status, source, fee_minor, currency, "
+        f"created_by_user_id) ON appointments TO {DEFINER};"
+    )
+    op.execute(
+        f"GRANT INSERT (id, clinic_id, appointment_id, from_status, to_status, actor_user_id, "
+        f"reason, created_at) ON appointment_status_history TO {DEFINER};"
+    )
+
     # ------------------------------------------------------------------
     # 3. Functions, owner, and ACL.
     # ------------------------------------------------------------------
