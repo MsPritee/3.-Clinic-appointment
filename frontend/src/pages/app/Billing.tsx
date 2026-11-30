@@ -242,7 +242,7 @@ function InvoiceDrawer({
         {invoiceQuery.isLoading && <div className="skeleton h-64 w-full" />}
         {invoiceQuery.error && <ErrorState message="Could not load this invoice." onRetry={() => invoiceQuery.refetch()} />}
         {invoice && (
-          <div className="print-area space-y-5">
+          <div id="invoice-print" className="print-area space-y-5">
             <div className="flex items-start justify-between">
               <div>
                 <p className="font-display text-xl font-semibold text-ink-950">{invoice.invoice_number}</p>

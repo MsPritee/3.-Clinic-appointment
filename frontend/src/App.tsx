@@ -1,4 +1,5 @@
 import type { ReactNode } from 'react'
+import { lazy, Suspense } from 'react'
 import { Navigate, Route, Routes, useLocation } from 'react-router-dom'
 import { AppLayout } from '@/components/layout/AppLayout'
 import { PageLoader } from '@/components/ui'
@@ -6,21 +7,23 @@ import { useAuth } from '@/lib/auth-context'
 import type { Role } from '@/lib/types'
 import NoAccessPage from '@/pages/NoAccess'
 import NotFoundPage from '@/pages/NotFound'
-import AppointmentsPage from '@/pages/app/Appointments'
-import BillingPage from '@/pages/app/Billing'
-import DashboardPage from '@/pages/app/Dashboard'
-import PatientsPage from '@/pages/app/Patients'
-import QueuePage from '@/pages/app/Queue'
-import ReportsPage from '@/pages/app/Reports'
-import SettingsPage from '@/pages/app/Settings'
-import ForgotPasswordPage from '@/pages/auth/ForgotPassword'
-import LoginPage from '@/pages/auth/Login'
-import RegisterPage from '@/pages/auth/Register'
-import ResetPasswordPage from '@/pages/auth/ResetPassword'
-import VerifyEmailPage from '@/pages/auth/VerifyEmail'
-import PlatformConsole from '@/pages/platform/PlatformConsole'
-import ClinicBookingPage from '@/pages/public/ClinicBooking'
-import ClinicDirectoryPage from '@/pages/public/ClinicDirectory'
+const AppointmentsPage = lazy(() => import('@/pages/app/Appointments'))
+const AvailabilityPage = lazy(() => import('@/pages/app/Availability'))
+const BillingPage = lazy(() => import('@/pages/app/Billing'))
+const DashboardPage = lazy(() => import('@/pages/app/Dashboard'))
+const NotificationsPage = lazy(() => import('@/pages/app/Notifications'))
+const PatientsPage = lazy(() => import('@/pages/app/Patients'))
+const QueuePage = lazy(() => import('@/pages/app/Queue'))
+const ReportsPage = lazy(() => import('@/pages/app/Reports'))
+const SettingsPage = lazy(() => import('@/pages/app/Settings'))
+const ForgotPasswordPage = lazy(() => import('@/pages/auth/ForgotPassword'))
+const LoginPage = lazy(() => import('@/pages/auth/Login'))
+const RegisterPage = lazy(() => import('@/pages/auth/Register'))
+const ResetPasswordPage = lazy(() => import('@/pages/auth/ResetPassword'))
+const VerifyEmailPage = lazy(() => import('@/pages/auth/VerifyEmail'))
+const PlatformConsole = lazy(() => import('@/pages/platform/PlatformConsole'))
+const ClinicBookingPage = lazy(() => import('@/pages/public/ClinicBooking'))
+const ClinicDirectoryPage = lazy(() => import('@/pages/public/ClinicDirectory'))
 
 export default function App() {
   const { status } = useAuth()
@@ -34,6 +37,7 @@ export default function App() {
   }
 
   return (
+    <Suspense fallback={<div className="flex min-h-screen items-center justify-center bg-ink-50"><PageLoader label="Loading" /></div>}>
     <Routes>
       <Route path="/" element={<ClinicDirectoryPage />} />
       <Route path="/c/:slug" element={<ClinicBookingPage />} />
@@ -55,6 +59,15 @@ export default function App() {
       >
         <Route index element={<DashboardPage />} />
         <Route path="appointments" element={<AppointmentsPage />} />
+        <Route
+          path="availability"
+          element={
+            <RequireRole roles={['clinic_admin', 'receptionist', 'doctor']}>
+              <AvailabilityPage />
+            </RequireRole>
+          }
+        />
+        <Route path="notifications" element={<NotificationsPage />} />
         <Route
           path="queue"
           element={
@@ -110,6 +123,7 @@ export default function App() {
 
       <Route path="*" element={<NotFoundPage />} />
     </Routes>
+    </Suspense>
   )
 }
 

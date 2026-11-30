@@ -1,4 +1,4 @@
-import { useMutation, useQuery } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   ArrowLeft,
   ArrowRight,
@@ -14,10 +14,11 @@ import {
   UserRound,
 } from 'lucide-react'
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { Link, useParams } from 'react-router-dom'
+import { Link, useParams, useSearchParams } from 'react-router-dom'
 import { PublicLayout } from '@/components/layout/PublicLayout'
+import { resolveStandaloneContext, type StandaloneContext } from '@/lib/standalone'
 import { EmptyState, ErrorState, PageLoader, Spinner } from '@/components/ui'
-import { api } from '@/lib/api'
+import { ApiError, api } from '@/lib/api'
 import { errorMessage } from '@/lib/error'
 import {
   addDaysIso,
@@ -33,8 +34,146 @@ import type { Appointment, Availability, ClinicPublic, Slot } from '@/lib/types'
 
 type Step = 1 | 2 | 3
 
+type BookingConfirmationData = {
+  reference: string
+  patientName?: string
+  doctorName: string
+  startAt: string
+  timezone: string
+  serviceName: string
+  feeMinor: number
+  currency: string
+}
+
+const CONFIRMATION_STORAGE_PREFIX = 'clinicflow:booking-confirmation:'
+
+function confirmationFromAppointment(appointment: Appointment): BookingConfirmationData {
+  return {
+    reference: appointment.reference,
+    patientName: appointment.patient?.full_name ?? undefined,
+    doctorName: appointment.doctor.display_name,
+    startAt: appointment.start_at,
+    timezone: appointment.timezone,
+    serviceName: appointment.service.name,
+    feeMinor: appointment.fee_minor,
+    currency: appointment.currency,
+  }
+}
+
+function readStoredConfirmation(slug: string): BookingConfirmationData | null {
+  try {
+    const raw = sessionStorage.getItem(`${CONFIRMATION_STORAGE_PREFIX}${slug}`)
+    if (!raw) return null
+    const value = JSON.parse(raw) as Partial<BookingConfirmationData>
+    if (
+      typeof value.reference !== 'string' ||
+      typeof value.doctorName !== 'string' ||
+      typeof value.startAt !== 'string' ||
+      typeof value.timezone !== 'string' ||
+      typeof value.serviceName !== 'string' ||
+      typeof value.feeMinor !== 'number' ||
+      typeof value.currency !== 'string'
+    ) {
+      return null
+    }
+    // Patient name, phone and email are deliberately never persisted.
+    return {
+      reference: value.reference,
+      doctorName: value.doctorName,
+      startAt: value.startAt,
+      timezone: value.timezone,
+      serviceName: value.serviceName,
+      feeMinor: value.feeMinor,
+      currency: value.currency,
+    }
+  } catch {
+    return null
+  }
+}
+
+function writeStoredConfirmation(slug: string, data: BookingConfirmationData): void {
+  try {
+    const { reference, doctorName, startAt, timezone, serviceName, feeMinor, currency } = data
+    sessionStorage.setItem(
+      `${CONFIRMATION_STORAGE_PREFIX}${slug}`,
+      JSON.stringify({ reference, doctorName, startAt, timezone, serviceName, feeMinor, currency }),
+    )
+  } catch {
+    // Storage may be unavailable or full; the in-memory confirmation still works.
+  }
+}
+
+function clearStoredConfirmation(slug: string): void {
+  try {
+    sessionStorage.removeItem(`${CONFIRMATION_STORAGE_PREFIX}${slug}`)
+  } catch {
+    // Ignore unavailable storage.
+  }
+}
+
+type BookingErrorFeedback = { message: string; fields: Record<string, string>; refreshSlots: boolean }
+
+function bookingErrorFeedback(error: unknown): BookingErrorFeedback {
+  const fields: Record<string, string> = {}
+  if (error instanceof ApiError) {
+    const items = error.details?.fields
+    if (Array.isArray(items)) {
+      for (const item of items) {
+        const loc = (item as { loc?: unknown } | null)?.loc
+        if (!Array.isArray(loc) || loc.length === 0) continue
+        const name = String(loc[loc.length - 1] ?? '')
+        if (name === 'patient_name' && !fields.patient_name) fields.patient_name = 'Enter your full name.'
+        if (name === 'phone' && !fields.phone) fields.phone = 'Enter a valid phone number.'
+        if (name === 'email' && !fields.email) fields.email = 'Enter a valid email address.'
+        if (name === 'start_at' && !fields.start_at)
+          fields.start_at = 'That time is no longer available. Choose another slot.'
+      }
+    }
+    if (error.status === 409) {
+      return {
+        message: 'That time was just booked or is no longer available. Please choose another slot.',
+        fields,
+        refreshSlots: true,
+      }
+    }
+    if (error.status === 429) {
+      return { message: 'Too many booking attempts. Please wait a moment and try again.', fields, refreshSlots: false }
+    }
+    if (error.status === 400 || error.status === 422) {
+      return {
+        message: Object.keys(fields).length
+          ? 'Please check the highlighted details and try again.'
+          : 'Please check your details and try again.',
+        fields,
+        refreshSlots: false,
+      }
+    }
+  }
+  return {
+    message: 'We could not complete your booking. Please try again.',
+    fields,
+    refreshSlots: false,
+  }
+}
+
+function normaliseIndianMobile(value: string): string {
+  let compact = value.trim().replace(/[\s-]/g, '')
+  if (compact.startsWith('+91')) compact = compact.slice(3)
+  else if (compact.length === 12 && compact.startsWith('91')) compact = compact.slice(2)
+  return compact
+}
+
+function isValidIndianMobile(value: string): boolean {
+  return /^[6-9]\d{9}$/.test(normaliseIndianMobile(value))
+}
+
 export default function ClinicBookingPage() {
   const { slug = '' } = useParams()
+  const [searchParams] = useSearchParams()
+  const standalone = useMemo<StandaloneContext>(
+    () => resolveStandaloneContext(searchParams.toString()),
+    [searchParams]
+  )
   const { toast } = useToast()
   const [step, setStep] = useState<Step>(1)
   const [serviceId, setServiceId] = useState<string | null>(null)
@@ -43,8 +182,18 @@ export default function ClinicBookingPage() {
   const [slot, setSlot] = useState<Slot | null>(null)
   const [form, setForm] = useState({ name: '', phone: '', email: '' })
   const [formError, setFormError] = useState<string | null>(null)
-  const [booking, setBooking] = useState<Appointment | null>(null)
+  const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({})
+  const [apiError, setApiError] = useState<string | null>(null)
+  const [confirmation, setConfirmation] = useState<BookingConfirmationData | null>(() =>
+    readStoredConfirmation(slug),
+  )
   const keyRef = useRef<string>(crypto.randomUUID())
+  const submitGuardRef = useRef(false)
+  const queryClient = useQueryClient()
+
+  useEffect(() => {
+    setConfirmation(readStoredConfirmation(slug))
+  }, [slug])
 
   const clinicQuery = useQuery({
     queryKey: ['public', 'clinic', slug],
@@ -103,25 +252,52 @@ export default function ClinicBookingPage() {
         idempotency_key: keyRef.current,
       }),
     onSuccess: (appointment) => {
-      setBooking(appointment)
+      const data = confirmationFromAppointment(appointment)
+      setConfirmation(data)
+      writeStoredConfirmation(slug, data)
+      setFormError(null)
+      setFieldErrors({})
+      setApiError(null)
       window.scrollTo({ top: 0, behavior: 'smooth' })
     },
     onError: (error) => {
-      toast({ title: 'Booking failed', description: errorMessage(error), tone: 'error' })
+      submitGuardRef.current = false
+      const feedback = bookingErrorFeedback(error)
+      setFieldErrors(feedback.fields)
+      setApiError(feedback.message)
+      if (feedback.refreshSlots) {
+        queryClient.invalidateQueries({ queryKey: ['public', 'availability', slug] })
+      }
+      toast({ title: 'Booking failed', description: feedback.message, tone: 'error' })
     },
   })
 
   const submitBooking = (event: React.FormEvent) => {
     event.preventDefault()
+    if (submitGuardRef.current || bookMutation.isPending) return
     setFormError(null)
+    setFieldErrors({})
+    setApiError(null)
     if (form.name.trim().length < 2) return setFormError('Enter your full name.')
-    if (form.phone.trim().length < 6) return setFormError('Enter a phone number the clinic can reach you on.')
+
+    const phone = form.phone.trim()
+    const requiresIndianMobile = clinic?.currency === 'INR'
+    if (requiresIndianMobile) {
+      if (!phone) return setFormError('Enter your 10-digit mobile number.')
+      if (!isValidIndianMobile(phone)) {
+        return setFormError('Enter a valid 10-digit Indian mobile number starting with 6, 7, 8 or 9.')
+      }
+    } else if (phone.length < 6) {
+      return setFormError('Enter a phone number the clinic can reach you on.')
+    }
+
+    submitGuardRef.current = true
     bookMutation.mutate()
   }
 
   if (clinicQuery.isLoading) {
     return (
-      <PublicLayout>
+      <PublicLayout clinic={clinic} standalone={standalone.isStandalone} returnUrl={standalone.returnUrl}>
         <PageLoader label="Loading clinic" />
       </PublicLayout>
     )
@@ -129,16 +305,22 @@ export default function ClinicBookingPage() {
 
   if (clinicQuery.error || !clinic) {
     return (
-      <PublicLayout>
+      <PublicLayout clinic={clinic} standalone={standalone.isStandalone} returnUrl={standalone.returnUrl}>
         <div className="mx-auto max-w-3xl px-4 py-20">
           <ErrorState
             message="We could not find that clinic. It may have been unpublished."
             onRetry={() => clinicQuery.refetch()}
           />
           <div className="text-center">
-            <Link to="/" className="link text-sm">
-              Browse all clinics
-            </Link>
+            {standalone.returnUrl ? (
+              <a href={standalone.returnUrl} className="link text-sm">
+                Back to clinic website
+              </a>
+            ) : !standalone.isStandalone ? (
+              <Link to="/" className="link text-sm">
+                Browse all clinics
+              </Link>
+            ) : null}
           </div>
         </div>
       </PublicLayout>
@@ -146,12 +328,18 @@ export default function ClinicBookingPage() {
   }
 
   return (
-    <PublicLayout>
+    <PublicLayout clinic={clinic} standalone={standalone.isStandalone} returnUrl={standalone.returnUrl}>
       <div className="border-b border-ink-100 bg-white">
         <div className="mx-auto max-w-6xl px-4 py-10 sm:px-6">
-          <Link to="/" className="inline-flex items-center gap-1.5 text-xs font-semibold text-ink-500 hover:text-ink-800">
-            <ArrowLeft className="h-3.5 w-3.5" /> All clinics
-          </Link>
+          {standalone.returnUrl ? (
+            <a href={standalone.returnUrl} className="inline-flex items-center gap-1.5 text-xs font-semibold text-ink-500 hover:text-ink-800">
+              <ArrowLeft className="h-3.5 w-3.5" /> Back to {clinic.name} website
+            </a>
+          ) : !standalone.isStandalone ? (
+            <Link to="/" className="inline-flex items-center gap-1.5 text-xs font-semibold text-ink-500 hover:text-ink-800">
+              <ArrowLeft className="h-3.5 w-3.5" /> All clinics
+            </Link>
+          ) : null}
           <div className="mt-5 flex flex-col gap-5 sm:flex-row sm:items-start sm:justify-between">
             <div>
               <div className="flex items-center gap-3">
@@ -192,8 +380,13 @@ export default function ClinicBookingPage() {
       </div>
 
       <div className="mx-auto max-w-6xl px-4 py-8 sm:px-6 lg:py-10">
-        {booking ? (
-          <BookingConfirmation appointment={booking} clinic={clinic} />
+        {confirmation ? (
+          <BookingConfirmation
+            data={confirmation}
+            clinic={clinic}
+            standalone={standalone.isStandalone}
+            returnUrl={standalone.returnUrl}
+          />
         ) : (
           <div className="grid gap-8 lg:grid-cols-[1fr_340px]">
             <div>
@@ -210,6 +403,7 @@ export default function ClinicBookingPage() {
                           type="button"
                           className="group rounded-xl border border-ink-200 bg-white p-4 text-left shadow-sm transition hover:-translate-y-0.5 hover:border-brand-300 hover:shadow-card"
                           onClick={() => {
+                            clearStoredConfirmation(slug)
                             setServiceId(item.id)
                             setDoctorId(null)
                             setSlot(null)
@@ -362,6 +556,9 @@ export default function ClinicBookingPage() {
                                   onClick={() => {
                                     setSlot(item)
                                     keyRef.current = crypto.randomUUID()
+                                    submitGuardRef.current = false
+                                    setFieldErrors({})
+                                    setApiError(null)
                                     setStep(3)
                                   }}
                                 >
@@ -403,6 +600,9 @@ export default function ClinicBookingPage() {
                           value={form.name}
                           onChange={(event) => setForm({ ...form, name: event.target.value })}
                         />
+                        {fieldErrors.patient_name && (
+                          <p className="mt-1 text-xs text-red-700">{fieldErrors.patient_name}</p>
+                        )}
                       </div>
                       <div className="grid gap-4 sm:grid-cols-2">
                         <div>
@@ -412,11 +612,18 @@ export default function ClinicBookingPage() {
                           <input
                             id="phone"
                             className="input"
-                            placeholder="+91 98765 43210"
+                            placeholder={clinic.currency === 'INR' ? '98765 43210' : '+1 555 000 0000'}
                             autoComplete="tel"
+                            inputMode="tel"
                             value={form.phone}
                             onChange={(event) => setForm({ ...form, phone: event.target.value })}
                           />
+                          {clinic.currency === 'INR' && (
+                            <p className="mt-1 text-[11px] text-ink-400">10-digit Indian mobile number</p>
+                          )}
+                          {fieldErrors.phone && (
+                            <p className="mt-1 text-xs text-red-700">{fieldErrors.phone}</p>
+                          )}
                         </div>
                         <div>
                           <label className="label" htmlFor="email">
@@ -431,11 +638,15 @@ export default function ClinicBookingPage() {
                             value={form.email}
                             onChange={(event) => setForm({ ...form, email: event.target.value })}
                           />
+                          {fieldErrors.email && <p className="mt-1 text-xs text-red-700">{fieldErrors.email}</p>}
                         </div>
                       </div>
-                      {formError && (
-                        <p className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">
-                          {formError}
+                      {(formError || apiError) && (
+                        <p
+                          role="alert"
+                          className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700"
+                        >
+                          {apiError ?? formError}
                         </p>
                       )}
                       <p className="text-[11px] leading-5 text-ink-400">
@@ -443,8 +654,13 @@ export default function ClinicBookingPage() {
                         you need to cancel, please call the clinic.
                       </p>
                       <button type="submit" className="btn-primary w-full" disabled={bookMutation.isPending}>
-                        {bookMutation.isPending ? <Loader2 className="h-4 w-4 animate-spin" /> : null}
-                        Confirm appointment · {money(slot ? service?.price_minor ?? 0 : 0, clinic.currency)}
+                        {bookMutation.isPending ? (
+                          <>
+                            <Loader2 className="h-4 w-4 animate-spin" /> Booking your appointment…
+                          </>
+                        ) : (
+                          <>Confirm appointment · {money(slot ? service?.price_minor ?? 0 : 0, clinic.currency)}</>
+                        )}
                       </button>
                     </form>
                   </section>
@@ -486,9 +702,16 @@ export default function ClinicBookingPage() {
                     {service ? money(service.price_minor, service.currency) : '—'}
                   </span>
                 </div>
-                <p className="mt-2 text-[11px] leading-5 text-ink-400">
-                  Pay at the clinic. Reception will give you a receipt after the visit.
-                </p>
+                <div className="mt-4 rounded-xl border border-ink-100 bg-ink-50/70 p-3.5">
+                  <p className="text-[11px] font-semibold uppercase tracking-wider text-ink-500">Payment</p>
+                  <p className="mt-1.5 text-xs leading-5 text-ink-700">
+                    <strong>Cash at the clinic</strong> — pay reception after your visit. Your receipt is generated
+                    automatically once reception confirms the cash has been received.
+                  </p>
+                  <p className="mt-1.5 text-[11px] leading-5 text-ink-400">
+                    Online payment is not available for this clinic. No payment is taken when you submit this form.
+                  </p>
+                </div>
               </div>
               <div className="mt-3 rounded-xl border border-ink-200 bg-ink-50/70 p-4 text-xs leading-5 text-ink-500">
                 <p className="font-semibold text-ink-700">Need to change something?</p>
@@ -569,35 +792,46 @@ function SummaryRow({
   )
 }
 
-function BookingConfirmation({ appointment, clinic }: { appointment: Appointment; clinic: ClinicPublic }) {
+function BookingConfirmation({
+  data,
+  clinic,
+  standalone,
+  returnUrl,
+}: {
+  data: BookingConfirmationData
+  clinic: ClinicPublic
+  standalone: boolean
+  returnUrl: string | null
+}) {
   return (
     <div className="mx-auto max-w-2xl animate-fade-in">
       <div className="overflow-hidden rounded-2xl border border-ink-200 bg-white shadow-card">
-        <div className="bg-brand-800 px-6 py-8 text-center text-white">
+        <div
+          className="px-6 py-8 text-center text-white"
+          style={{ backgroundColor: clinic.brand_color || '#2c9a87' }}
+        >
           <span className="mx-auto flex h-12 w-12 items-center justify-center rounded-full bg-white/10">
             <Check className="h-6 w-6" />
           </span>
           <h1 className="mt-4 font-display text-2xl font-semibold">Appointment confirmed</h1>
           <p className="mt-1 text-sm text-brand-100">We look forward to seeing you at {clinic.name}.</p>
           <p className="mt-4 inline-flex items-center gap-2 rounded-full bg-white/10 px-4 py-1.5 font-mono text-sm font-semibold tracking-wider">
-            {appointment.reference}
+            {data.reference}
           </p>
         </div>
         <div className="space-y-4 px-6 py-6">
           <div className="grid gap-4 sm:grid-cols-2">
-            <Detail label="Patient" value={appointment.patient?.full_name ?? '—'} />
-            <Detail label="Doctor" value={appointment.doctor.display_name} />
-            <Detail
-              label="Date"
-              value={formatLongDate(appointment.start_at, appointment.timezone)}
-            />
-            <Detail label="Time" value={formatTime(appointment.start_at, appointment.timezone)} />
-            <Detail label="Service" value={appointment.service.name} />
-            <Detail label="Fee" value={money(appointment.fee_minor, appointment.currency)} />
+            {data.patientName && <Detail label="Patient" value={data.patientName} />}
+            <Detail label="Doctor" value={data.doctorName} />
+            <Detail label="Date" value={formatLongDate(data.startAt, data.timezone)} />
+            <Detail label="Time" value={formatTime(data.startAt, data.timezone)} />
+            <Detail label="Service" value={data.serviceName} />
+            <Detail label="Fee" value={money(data.feeMinor, data.currency)} />
           </div>
           <div className="rounded-xl bg-ink-50 p-4 text-xs leading-6 text-ink-600">
             <p className="font-semibold text-ink-800">Before you arrive</p>
             <p>Please reach the clinic 10 minutes early and quote your reference at reception.</p>
+            <p>Pay at reception after your visit. Your receipt is generated once reception confirms payment.</p>
             {clinic.phone && (
               <p>
                 To change this booking, call{' '}
@@ -609,12 +843,25 @@ function BookingConfirmation({ appointment, clinic }: { appointment: Appointment
             )}
           </div>
           <div className="flex flex-col gap-2 sm:flex-row">
-            <Link to={`/c/${clinic.slug}`} className="btn-secondary flex-1">
+            <button
+              type="button"
+              className="btn-secondary flex-1"
+              onClick={() => {
+                clearStoredConfirmation(clinic.slug)
+                window.location.assign(`${window.location.pathname}${window.location.search}`)
+              }}
+            >
               Book another visit
-            </Link>
-            <Link to="/" className="btn-primary flex-1">
-              Browse clinics <ArrowRight className="h-4 w-4" />
-            </Link>
+            </button>
+            {returnUrl ? (
+              <a href={returnUrl} className="btn-primary flex-1 text-center">
+                Back to {clinic.name} website <ArrowRight className="h-4 w-4" />
+              </a>
+            ) : !standalone ? (
+              <Link to="/" className="btn-primary flex-1">
+                Browse clinics <ArrowRight className="h-4 w-4" />
+              </Link>
+            ) : null}
           </div>
         </div>
       </div>

@@ -9,6 +9,7 @@ import {
   LogIn,
   Play,
   Plus,
+  Printer,
   Search,
   UserX,
   XCircle,
@@ -52,7 +53,9 @@ import type {
   AppointmentList,
   AppointmentStatus,
   ClinicAccess,
+  Receipt,
   Slot,
+  StaffAvailabilityList,
 } from '@/lib/types'
 
 const statusOptions: AppointmentStatus[] = [
@@ -149,6 +152,8 @@ export default function AppointmentsPage() {
           )}
         </div>
       </div>
+
+      {!isPatient && <AvailabilityStrip base={base} />}
 
       {!isPatient && (
         <div className="grid gap-3 sm:grid-cols-4">
@@ -681,6 +686,7 @@ function AppointmentDrawer({
   const [paymentOpen, setPaymentOpen] = useState(false)
   const [rescheduleOpen, setRescheduleOpen] = useState(false)
   const [confirmAction, setConfirmAction] = useState<'cancel' | 'no_show' | null>(null)
+  const [receiptPaymentId, setReceiptPaymentId] = useState<string | null>(null)
 
   const detailQuery = useQuery({
     queryKey: ['appointment', base, id],
@@ -911,7 +917,9 @@ function AppointmentDrawer({
             base={base}
             invoice={appointment.invoice}
             onPaid={() => refresh()}
+            onReceipt={(r) => setReceiptPaymentId(r.payment_id)}
           />
+          <ReceiptModal base={base} paymentId={receiptPaymentId} timezone={appointment.timezone} onClose={() => setReceiptPaymentId(null)} />
           <RescheduleModal
             open={rescheduleOpen}
             onClose={() => setRescheduleOpen(false)}
@@ -1026,6 +1034,95 @@ function DetailItem({ label, value }: { label: string; value: string }) {
     <div>
       <p className="text-[10px] font-semibold uppercase tracking-wider text-ink-400">{label}</p>
       <p className="mt-0.5 font-medium text-ink-800">{value}</p>
+    </div>
+  )
+}
+
+
+function ReceiptModal({ base, paymentId, timezone, onClose }: { base: string; paymentId: string | null; timezone: string; onClose: () => void }) {
+  const query = useQuery({
+    queryKey: ['receipt', base, paymentId],
+    queryFn: () => api.get<Receipt>(`${base}/payments/${paymentId}/receipt`),
+    enabled: Boolean(paymentId),
+  })
+  const receipt = query.data
+  return (
+    <Modal
+      open={Boolean(paymentId)}
+      onClose={onClose}
+      title={receipt ? `Receipt ${receipt.receipt_number}` : 'Receipt'}
+      description={receipt ? `${receipt.invoice_number} · ${receipt.patient_name}` : undefined}
+      width="lg"
+      footer={
+        <>
+          <button type="button" className="btn-secondary" onClick={onClose}>Close</button>
+          <button type="button" className="btn-primary" onClick={() => window.print()} disabled={!receipt}><Printer className="h-4 w-4" /> Print</button>
+        </>
+      }
+    >
+      {query.isLoading && <div className="skeleton h-64 w-full" />}
+      {query.error && <ErrorState message="Could not load receipt." onRetry={() => query.refetch()} />}
+      {receipt && (
+        <div id="receipt-print" className="print-area space-y-4 text-sm">
+          <div className="flex flex-wrap items-start justify-between gap-3 rounded-xl border border-ink-200 bg-ink-50/60 p-4">
+            <div>
+              <p className="font-display text-lg font-semibold text-ink-950">{receipt.clinic_name}</p>
+              <p className="text-xs text-ink-500">{[receipt.clinic_address, receipt.clinic_phone, receipt.clinic_email].filter(Boolean).join(' · ') || 'Clinic receipt'}</p>
+            </div>
+            <div className="text-right text-xs text-ink-600">
+              <p><span className="font-medium">Receipt:</span> {receipt.receipt_number}</p>
+              <p><span className="font-medium">Invoice:</span> {receipt.invoice_number}</p>
+              <p><span className="font-medium">Status:</span> <span className="capitalize">{receipt.invoice_status.replace('_', ' ')}</span></p>
+            </div>
+          </div>
+          <div className="grid gap-3 sm:grid-cols-2">
+            <div className="rounded-xl border border-ink-200 p-3">
+              <p className="text-[10px] font-semibold uppercase tracking-wider text-ink-400">Patient & appointment</p>
+              <p className="mt-1 font-medium text-ink-900">{receipt.patient_name}{receipt.patient_number ? ` (${receipt.patient_number})` : ''}</p>
+              <p className="text-xs text-ink-500">Appointment {receipt.appointment_reference}</p>
+              <p className="text-xs text-ink-500">{formatDateTime(receipt.appointment_date, timezone)}</p>
+              {(receipt.doctor_name || receipt.service_name) && <p className="text-xs text-ink-500">{[receipt.doctor_name, receipt.service_name].filter(Boolean).join(' · ')}</p>}
+            </div>
+            <div className="rounded-xl border border-ink-200 p-3">
+              <p className="text-[10px] font-semibold uppercase tracking-wider text-ink-400">Payment</p>
+              <p className="mt-1 font-medium text-ink-900">{money(receipt.payment_amount_minor, receipt.currency)} · <span className="uppercase">{receipt.payment_method}</span></p>
+              <p className="text-xs text-ink-500">Paid {formatDateTime(receipt.paid_at, timezone)}</p>
+              <p className="text-xs text-ink-500">Reference: {receipt.payment_reference || '—'}</p>
+              <p className="text-xs text-ink-500 capitalize">{receipt.payment_status.replace('_', ' ')}</p>
+            </div>
+          </div>
+          <div className="rounded-xl border border-ink-200 p-3">
+            <p className="text-[10px] font-semibold uppercase tracking-wider text-ink-400">Invoice summary</p>
+            <div className="mt-2 grid grid-cols-2 gap-2 text-sm sm:grid-cols-4">
+              <div><p className="text-xs text-ink-500">Total</p><p className="font-semibold">{money(receipt.total_invoice_amount_minor, receipt.currency)}</p></div>
+              <div><p className="text-xs text-ink-500">Previous payments</p><p className="font-semibold">{money(receipt.previous_payments_minor, receipt.currency)}</p></div>
+              <div><p className="text-xs text-ink-500">Paid total</p><p className="font-semibold text-emerald-700">{money(receipt.amount_paid_total_minor, receipt.currency)}</p></div>
+              <div><p className="text-xs text-ink-500">Remaining</p><p className="font-semibold text-red-600">{money(receipt.remaining_balance_minor, receipt.currency)}</p></div>
+            </div>
+          </div>
+        </div>
+      )}
+    </Modal>
+  )
+}
+
+function AvailabilityStrip({ base }: { base: string }) {
+  const query = useQuery({
+    queryKey: ['availability', 'strip', base],
+    queryFn: () => api.get<StaffAvailabilityList>(`${base}/availability/doctors`),
+    refetchInterval: 60_000,
+  })
+  const disrupted = (query.data?.items ?? []).filter((item) => item.status !== 'available')
+  if (disrupted.length === 0) return null
+  return (
+    <div className="flex flex-wrap items-center gap-2 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+      <span className="font-semibold">Doctor update:</span>
+      {disrupted.map((item) => (
+        <span key={item.doctor_id} className="rounded-md bg-white px-2 py-1">
+          {item.doctor_name} · {item.status === 'delayed' ? 'delayed' : 'unavailable'} · {item.affected_count} affected
+        </span>
+      ))}
+      <Link to="/app/availability" className="ml-auto font-semibold underline underline-offset-2">Review</Link>
     </div>
   )
 }

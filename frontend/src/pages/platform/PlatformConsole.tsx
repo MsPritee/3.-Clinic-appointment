@@ -148,7 +148,7 @@ export default function PlatformConsole() {
                     <td className="td text-right">
                       <div className="flex items-center justify-end gap-1.5">
                         <a
-                          href={`/clinic/${clinic.slug}`}
+                          href={`/c/${clinic.slug}`}
                           target="_blank"
                           rel="noreferrer"
                           className="btn-ghost btn-sm px-2"

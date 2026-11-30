@@ -10,7 +10,7 @@ export function Spinner({ className }: { className?: string }) {
 
 export function PageLoader({ label = 'Loading workspace' }: { label?: string }) {
   return (
-    <div className="flex min-h-[45vh] flex-col items-center justify-center gap-3 text-ink-500">
+    <div className="flex min-h-[45vh] flex-col items-center justify-center gap-3 text-ink-600">
       <Spinner className="h-7 w-7" />
       <p className="text-sm">{label}</p>
     </div>
@@ -35,7 +35,7 @@ export function EmptyState({
       </div>
       <div>
         <p className="font-display font-semibold text-ink-900">{title}</p>
-        {description && <p className="mt-1 max-w-sm text-sm text-ink-500">{description}</p>}
+        {description && <p className="mt-1 max-w-sm text-sm text-ink-600">{description}</p>}
       </div>
       {action}
     </div>

@@ -1,6 +1,8 @@
 import clsx from 'clsx'
 import {
+  Activity,
   BarChart3,
+  Bell,
   CalendarDays,
   ChevronDown,
   CreditCard,
@@ -24,15 +26,19 @@ import { Avatar } from '@/components/ui'
 const navItems = [
   { to: '/app', label: 'Dashboard', icon: LayoutDashboard, roles: ['clinic_admin', 'receptionist', 'doctor', 'patient'] },
   { to: '/app/appointments', label: 'Appointments', icon: CalendarDays, roles: ['clinic_admin', 'receptionist', 'doctor', 'patient'] },
+  { to: '/app/availability', label: 'Availability', icon: Activity, roles: ['clinic_admin', 'receptionist', 'doctor'] },
   { to: '/app/queue', label: 'Live queue', icon: ListOrdered, roles: ['clinic_admin', 'receptionist', 'doctor'] },
   { to: '/app/patients', label: 'Patients', icon: Users, roles: ['clinic_admin', 'receptionist', 'doctor'] },
   { to: '/app/billing', label: 'Payments', icon: CreditCard, roles: ['clinic_admin', 'receptionist'] },
   { to: '/app/reports', label: 'Reports', icon: BarChart3, roles: ['clinic_admin', 'receptionist'] },
+  { to: '/app/notifications', label: 'Notifications', icon: Bell, roles: ['clinic_admin', 'receptionist', 'doctor', 'patient'] },
   { to: '/app/settings', label: 'Settings', icon: Settings, roles: ['clinic_admin'] },
 ]
 
 const titleForPath: Array<[string, string]> = [
   ['/app/appointments', 'Appointments'],
+  ['/app/availability', 'Availability'],
+  ['/app/notifications', 'Notifications'],
   ['/app/queue', 'Live queue'],
   ['/app/patients', 'Patients'],
   ['/app/billing', 'Payments'],
@@ -70,6 +76,12 @@ export function AppLayout() {
 
   return (
     <div className="min-h-screen bg-ink-50">
+      <a
+        href="#main-content"
+        className="sr-only focus:not-sr-only focus:fixed focus:left-4 focus:top-4 focus:z-50 focus:rounded-md focus:bg-white focus:px-3 focus:py-2 focus:text-sm focus:font-semibold focus:text-ink-900 focus:shadow-lift"
+      >
+        Skip to main content
+      </a>
       {mobileOpen && (
         <button
           type="button"
@@ -246,7 +258,7 @@ export function AppLayout() {
           </div>
         </header>
 
-        <main className="mx-auto max-w-7xl px-4 py-6 sm:px-6 lg:py-8">
+        <main id="main-content" tabIndex={-1} className="mx-auto max-w-7xl px-4 py-6 sm:px-6 lg:py-8 outline-none">
           <Outlet />
         </main>
       </div>

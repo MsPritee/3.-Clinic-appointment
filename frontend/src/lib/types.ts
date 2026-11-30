@@ -318,6 +318,11 @@ export interface Invoice {
   payments: Payment[]
 }
 
+export interface PaymentRecorded extends Invoice {
+  payment_id?: string | null
+  payment?: Payment | null
+}
+
 export interface PaymentList {
   items: Payment[]
   total: number
@@ -326,6 +331,39 @@ export interface PaymentList {
   collected_minor: number
   refunded_minor: number
   currency: string
+}
+
+export interface Receipt {
+  receipt_number: string
+  payment_id: string
+  invoice_id: string
+  invoice_number: string
+  appointment_id: string
+  appointment_reference: string
+  appointment_date: string
+  patient_name: string
+  patient_number: string | null
+  doctor_name: string | null
+  service_name: string | null
+  clinic_name: string
+  clinic_phone: string | null
+  clinic_email: string | null
+  clinic_address: string | null
+  payment_amount_minor: number
+  payment_method: string
+  payment_reference: string | null
+  payment_status: string
+  paid_at: string
+  total_invoice_amount_minor: number
+  previous_payments_minor: number
+  amount_paid_total_minor: number
+  refunded_minor: number
+  remaining_balance_minor: number
+  currency: string
+  invoice_status: string
+  issued_at: string
+  items: InvoiceItem[]
+  payments: Payment[]
 }
 
 export interface Overview {
@@ -437,4 +475,100 @@ export interface ApiErrorPayload {
   code: string
   message: string
   details?: Record<string, unknown>
+}
+
+// --- Milestone 4: doctor availability & notifications --------------------
+
+export interface AvailabilityException {
+  id: string
+  doctor_id: string
+  branch_id: string
+  starts_at: string
+  ends_at: string
+  exception_type: string
+  reason: string | null
+  status: string
+  delay_minutes: number | null
+  category: string | null
+  note: string | null
+  return_unknown: boolean
+  resolved_at: string | null
+  created_at: string | null
+  updated_at: string | null
+}
+
+export interface AvailabilityImpact {
+  id: string
+  appointment_id: string
+  appointment_reference: string | null
+  patient_name: string | null
+  original_start_at: string
+  estimated_start_at: string | null
+  rescheduled_start_at: string | null
+  appointment_status: string
+  coordination_status: 'pending' | 'contacted' | 'rescheduled' | 'complete'
+  coordination_note: string | null
+  patient_notified: boolean
+  timezone: string
+  link: string
+}
+
+export interface DoctorAvailability {
+  doctor_id: string
+  doctor_name: string
+  status: 'available' | 'delayed' | 'temporarily_unavailable'
+  active_exception: AvailabilityException | null
+  upcoming: AvailabilityImpact[]
+  history: AvailabilityException[]
+  affected_count: number
+  timezone: string
+}
+
+export interface StaffAvailability {
+  doctor_id: string
+  doctor_name: string
+  status: 'available' | 'delayed' | 'temporarily_unavailable'
+  active_exception: AvailabilityException | null
+  affected_count: number
+  next_estimated_start_at: string | null
+}
+
+export interface StaffAvailabilityList {
+  items: StaffAvailability[]
+  timezone: string
+}
+
+export interface PatientImpact {
+  id: string
+  appointment_id: string
+  appointment_reference: string | null
+  doctor_name: string | null
+  service_name: string | null
+  original_start_at: string
+  estimated_start_at: string | null
+  rescheduled_start_at: string | null
+  appointment_status: string
+  timing_label: string
+  timezone: string
+  link: string
+}
+
+export interface AppNotification {
+  id: string
+  type: string
+  title: string
+  body: string
+  link: string | null
+  read_at: string | null
+  delivery_status: string
+  created_at: string
+  delivered_at: string | null
+}
+
+export interface NotificationPage {
+  items: AppNotification[]
+  total: number
+  unread: number
+  page: number
+  page_size: number
 }
