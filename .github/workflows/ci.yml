@@ -114,6 +114,10 @@ jobs:
         working-directory: ./frontend
         run: npm run lint
 
+      - name: Run unit tests
+        working-directory: ./frontend
+        run: npm test
+
       - name: Run TypeScript type check
         working-directory: ./frontend
         run: npx tsc --noEmit
@@ -123,6 +127,12 @@ jobs:
         env:
           VITE_API_URL: http://localhost:8000
         run: npm run build
+
+      - name: Lighthouse CI
+        working-directory: ./frontend
+        run: |
+          npm install -g @lhci/cli@0.14.x
+          lhci autorun
 
   security-scan:
     name: Security Scan
