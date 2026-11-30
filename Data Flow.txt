@@ -1,0 +1,19 @@
+sequenceDiagram
+    actor Patient
+    participant Website as Clinic Website
+    participant API as ClinicFlow Backend
+    participant DB as Central Database
+    participant Staff as ClinicFlow Dashboard
+
+    Patient->>Website: Book appointment
+    Website->>API: Send booking request
+    API->>API: Resolve clinic and validate request
+    API->>DB: Create tenant-scoped appointment
+    DB-->>API: Appointment reference
+    API-->>Website: Booking confirmation
+    Website-->>Patient: Clinic-branded confirmation
+
+    Staff->>API: View appointments
+    API->>DB: Fetch authorized clinic records
+    DB-->>API: Appointment records
+    API-->>Staff: Display appointment

@@ -1,0 +1,15 @@
+flowchart LR
+  subgraph CURRENT[Current boundary]
+    CA[Anonymous public route] --> CAD[get_anonymous_request_db runtime credential]
+    CAD --> CUC[set clinic GUC after definer profile]
+    CUC --> CDW[Direct ORM writes patients + appointments]
+    CDW --> CRLS[RLS clinic predicate WITH CHECK]
+    CP[PUBLIC EXECUTE on begin_public_context] -.unused.-> CA
+  end
+  subgraph TARGET[Target boundary]
+    TA[Anonymous public route] --> TAR[clinicflow_public zero grants]
+    TAR --> TBC[begin_public_context read-only]
+    TAR --> TF[app.public_create_booking DEFINER pinned search_path]
+    TF --> TRLS[no direct table grants for public role]
+    TF --> TAUD[audit no PII + idempotency FOR UPDATE]
+  end

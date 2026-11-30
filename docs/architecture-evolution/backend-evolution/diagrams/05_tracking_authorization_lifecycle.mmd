@@ -1,0 +1,12 @@
+stateDiagram-v2
+  [*] --> VerificationPending: start (hashed code, 5-min TTL)
+  VerificationPending --> Locked: too many attempts
+  VerificationPending --> Expired: TTL passed
+  VerificationPending --> Consumed: correct code (atomic consume)
+  Consumed --> TokenActive: hashed purpose/tenant/appointment-bound token issued (15-min proposal)
+  TokenActive --> TokenRevoked: explicit revoke
+  TokenActive --> Expired: TTL passed
+  TokenActive --> TokenActive: read tracking (per-token + per-IP limits)
+  Locked --> [*]
+  Expired --> [*]
+  TokenRevoked --> [*]

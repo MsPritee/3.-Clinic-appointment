@@ -1,0 +1,23 @@
+sequenceDiagram
+  actor Client
+  participant FE as Frontend api.ts
+  participant Dep as deps.py get_clinic_context
+  participant DB as begin_request_context / resolve_clinic
+  participant Handler as Route handler
+  participant PG as PostgreSQL RLS
+  Client->>FE: /api/v1/clinics/{clinic_id}/...
+  FE->>Dep: Bearer v2 token + cf_ctx cookie
+  Dep->>DB: verify sid ctx hash nonce -> ledger
+  DB-->>Dep: identity OK
+  Dep->>DB: active membership user_id clinic_id
+  alt not member / inactive / suspended
+    DB-->>Dep: no row
+    Dep-->>FE: 404 generic NOT_FOUND no context set
+  else member
+    DB-->>Dep: membership row
+    Dep->>PG: set_user_context + set_clinic_context transaction-local
+    Dep->>Handler: ClinicContext
+    Handler->>PG: query WHERE clinic_id = context.clinic_id
+    PG-->>Handler: RLS-filtered rows
+    Handler-->>FE: authorized clinic data
+  end

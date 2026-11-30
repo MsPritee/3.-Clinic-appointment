@@ -1,0 +1,24 @@
+flowchart TB
+  P[Patients] --> DIR[Public directory /]
+  P --> SITE[Clinic booking /c/:slug]
+  P --> STAND[External clinic site standalone=1]
+  STAND --> SITE
+  STAFF[Receptionist / Doctor] --> APP[/app/* SPA]
+  OWNER[Clinic owner] --> APP
+  PLAT[Platform admin] --> PLATFORM[/platform SPA]
+  SITE --> PUB[/api/v1/public/*]
+  DIR --> PUB
+  APP --> AUTH[/api/v1/auth/*]
+  APP --> TENANTAPI[/api/v1/clinics/{clinic_id}/*]
+  PLATFORM --> PLATAPI[/api/v1/platform/*]
+  PUB --> CORE[One modular FastAPI backend]
+  AUTH --> CORE
+  TENANTAPI --> CORE
+  PLATAPI --> CORE
+  CORE --> DB[(PostgreSQL single authoritative DB<br/>RLS clinic-only)]
+  CORE --> OUTBOX[notification_outbox + worker]
+  CORE --> AUDIT[audit_logs]
+  DB -.->|tenant-scoped rows| CORE
+  CORE -.-> SITE
+  CORE -.-> APP
+  CORE -.-> PLATFORM

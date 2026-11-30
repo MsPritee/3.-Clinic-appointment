@@ -1,0 +1,21 @@
+sequenceDiagram
+  actor P as Patient
+  participant W as Clinic tracking frontend
+  participant A as Public tracking API anonymous
+  participant D as DB hashed verification + definer
+  participant X as Simulated delivery adapter
+  P->>W: reference + phone
+  W->>A: POST verification/start
+  A->>D: definer resolve active appointment by reference+phone
+  D-->>A: generic 202 id + masked phone (same for no match)
+  A->>X: enqueue labelled simulated code delivery (no SMS WhatsApp)
+  A-->>W: verification_id + TTL
+  P->>W: enters code
+  W->>A: POST verification/confirm code hashed
+  A->>D: constant-time compare attempts lock consume then issue hashed tracking token
+  D-->>A: token + TTL or generic error
+  A-->>W: Bearer tracking token
+  W->>A: GET track with Bearer
+  A->>D: token row gives clinic/appointment; set clinic context; RLS
+  D-->>A: minimal TrackingOut
+  A-->>W: status projection

@@ -1,0 +1,19 @@
+sequenceDiagram
+  actor P as Patient (any clinic website)
+  participant W as Clinic website frontend
+  participant A as Public API clinicflow_public role
+  participant F as Definer app.public_create_booking
+  participant D as PostgreSQL narrow grants + RLS
+  P->>W: booking details
+  W->>A: GET profile / availability (begin_public_context read-only)
+  A->>D: definer public projections only
+  A-->>W: public data
+  W->>A: POST /book idempotency key
+  A->>F: server-resolved clinic id + validated inputs
+  F->>D: validate active clinic doctor service slot
+  F->>D: find/create patient with lock, appointment with EXCLUDE
+  F->>D: audit no PII, deduped outbox, idempotency FOR UPDATE
+  D-->>F: reference
+  F-->>A: PublicBookingConfirmation minimal projection
+  A-->>W: 201 minimal fields
+  W-->>P: clinic-branded confirmation

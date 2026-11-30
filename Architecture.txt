@@ -1,0 +1,117 @@
+flowchart TB
+
+    %% ENTRY POINTS
+    subgraph ENTRY["1. USER-FACING APPLICATIONS"]
+        P["Patients"]
+        W1["Clinic A Website<br/>Own branding, booking, tracking"]
+        W2["Clinic B Website<br/>Own branding, booking, tracking"]
+        WN["Other Clinic Websites<br/>Same reusable architecture"]
+
+        R["ClinicFlow Staff Application<br/>Receptionist, Doctor, Authorized Staff"]
+        SA["ClinicFlow Platform Admin<br/>Super Admin / Platform Owner"]
+
+        P --> W1
+        P --> W2
+        P --> WN
+    end
+
+    %% SECURITY BOUNDARY
+    subgraph EDGE["2. SECURE APPLICATION BOUNDARY"]
+        HTTPS["HTTPS / Domain Routing"]
+        RATE["Request Validation<br/>Rate Limiting / Security Controls"]
+        PUB["Public Clinic API"]
+        AUTH["Authentication and Authorization"]
+        STAFFAPI["Authenticated Staff API"]
+        ADMINAPI["Platform Admin API"]
+    end
+
+    W1 --> HTTPS
+    W2 --> HTTPS
+    WN --> HTTPS
+    R --> HTTPS
+    SA --> HTTPS
+
+    HTTPS --> RATE
+    RATE --> PUB
+    RATE --> AUTH
+    AUTH --> STAFFAPI
+    AUTH --> ADMINAPI
+
+    %% CORE PLATFORM
+    subgraph CORE["3. CLINICFLOW CORE PLATFORM - ONE MODULAR BACKEND"]
+
+        TENANT["Tenant Management<br/>Clinic and Domain Resolution"]
+
+        CONFIG["Clinic Configuration<br/>Branding, Doctors, Services, Timings"]
+
+        IDENTITY["Identity and Access Control<br/>Users, Roles, Permissions"]
+
+        BOOKING["Appointment Management<br/>Availability, Slots, Booking"]
+
+        TRACK["Secure Appointment Tracking<br/>Patient Verification"]
+
+        RECEPTION["Reception Management<br/>Calendar, Confirm, Reschedule, Cancel"]
+
+        DOCTOR["Doctor Management<br/>Schedules and Appointment Views"]
+
+        QUEUE["Queue Management<br/>Tokens and Queue Status"]
+
+        BILLING["Billing and Payments<br/>Payment Status and Receipts"]
+
+        REPORTS["Reports and Operational Data"]
+
+        AUDIT["Audit and Security Events"]
+    end
+
+    PUB --> TENANT
+    STAFFAPI --> IDENTITY
+    ADMINAPI --> IDENTITY
+
+    TENANT --> CONFIG
+    TENANT --> BOOKING
+    TENANT --> TRACK
+
+    IDENTITY --> RECEPTION
+    IDENTITY --> DOCTOR
+    IDENTITY --> QUEUE
+    IDENTITY --> BILLING
+    IDENTITY --> REPORTS
+
+    BOOKING --> RECEPTION
+    BOOKING --> DOCTOR
+    BOOKING --> QUEUE
+    BOOKING --> BILLING
+
+    %% DATA LAYER
+    subgraph DATA["4. CENTRAL DATA LAYER - BACKEND ACCESS ONLY"]
+        DB[("PostgreSQL<br/>Single Authoritative Database<br/>Tenant Isolation and RLS")]
+
+        FILES[("Private File Storage<br/>Only where required")]
+
+        LOGS[("Audit Records<br/>Sensitive Action History")]
+    end
+
+    CONFIG --> DB
+    TENANT --> DB
+    IDENTITY --> DB
+    BOOKING --> DB
+    TRACK --> DB
+    RECEPTION --> DB
+    DOCTOR --> DB
+    QUEUE --> DB
+    BILLING --> DB
+    REPORTS --> DB
+
+    CORE -.-> FILES
+    AUDIT --> LOGS
+    AUDIT --> DB
+
+    %% DATA RESPONSE
+    DB -.->|"Tenant-scoped results"| CORE
+
+    %% IMPORTANT RELATIONSHIPS
+    STAFFAPI -->|"Authorized clinic data"| R
+    ADMINAPI -->|"Platform-level data"| SA
+    PUB -->|"Public clinic data and booking responses"| W1
+    PUB -->|"Public clinic data and booking responses"| W2
+    PUB -->|"Public clinic data and booking responses"| WN

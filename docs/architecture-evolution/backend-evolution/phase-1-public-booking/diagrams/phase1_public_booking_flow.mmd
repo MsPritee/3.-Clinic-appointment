@@ -1,0 +1,8 @@
+flowchart LR
+  W[Sunrise standalone frontend] -->|HTTPS POST /api/v2/public/clinics/slug/book| A[ClinicFlow public API v2]
+  A --> T[Server-side tenant resolution<br/>app.public_clinic_profile]
+  T --> S[Shared availability + booking services]
+  S --> D[(PostgreSQL authoritative DB)]
+  D -->|persisted appointment| S
+  S --> M[Minimal PublicBookingConfirmation]
+  M --> W

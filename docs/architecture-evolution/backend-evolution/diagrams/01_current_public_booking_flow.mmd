@@ -1,0 +1,22 @@
+sequenceDiagram
+  actor P as Patient (Sunrise website)
+  participant W as Sunrise /appointment
+  participant A as Public API anonymous db
+  participant S as Services tenancy patients booking availability
+  participant D as PostgreSQL clinic GUC + RLS
+  P->>W: select service doctor date slot details
+  W->>A: GET /public/clinics/sunrise
+  A->>D: definer app.public_clinic_profile
+  D-->>A: public fields
+  W->>A: GET availability
+  A->>S: generate_slots(public=true)
+  S->>D: schedules exceptions occupied
+  A-->>W: slots
+  W->>A: POST /book idempotency key in body
+  A->>S: get_public_clinic sets clinic GUC
+  S->>D: INSERT patient + appointment under GUC
+  D-->>S: reference or 23P01 SLOT_UNAVAILABLE
+  S->>D: invoice history audit + outbox
+  D-->>A: commit
+  A-->>W: AppointmentOut 201 46 fields incl PII invoice queue
+  W-->>P: narrow confirmation 8 fields, time of day omitted

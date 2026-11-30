@@ -1,0 +1,9 @@
+stateDiagram-v2
+  [*] --> InvoiceUnpaid: booking creates invoice
+  InvoiceUnpaid --> InvoicePartial: record_payment partial (FOR UPDATE, idempotent)
+  InvoicePartial --> InvoicePaid: record_payment remaining
+  InvoiceUnpaid --> InvoicePaid: record_payment full
+  InvoicePaid --> PartiallyRefunded: refund (NO idempotency, NO row lock today)
+  PartiallyRefunded --> Refunded: further refund
+  InvoiceUnpaid --> Void: cancel appointment (voids unpaid/partial only)
+  Note over PartiallyRefunded,Refunded: Proposed: pending state, idempotency key, FOR UPDATE, event dedupe

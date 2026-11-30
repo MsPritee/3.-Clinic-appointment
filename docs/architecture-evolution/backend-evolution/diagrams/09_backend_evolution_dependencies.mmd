@@ -1,0 +1,18 @@
+flowchart TB
+  DB[Restore disposable DB + baseline] --> P1[Phase1 minimal projection C1+C2]
+  DB --> C3[Phase1 public role + definer C3]
+  C3 --> C6[Phase2 begin_clinic_context + lifecycle C6]
+  C6 --> C9[Phase2 worker context C9]
+  C9 --> C7[Phase2 R4 getter flip C7]
+  C3 --> C5[Phase1/3 abuse protection C5]
+  C6 --> C10[Phase3 tracking tables definers C10]
+  C5 --> C10
+  C10 --> C11[Phase3 tracking APIs C11]
+  C11 --> C12[Phase3 Sunrise tracking UI C12]
+  DB --> C14[Phase4 refund integrity C14]
+  DB --> C16[Phase4 transition registry C16]
+  C16 --> C17[Phase4 allowed_actions C17]
+  C6 --> C18[Phase5 readiness probes C18]
+  P1 --> P6[Phase6 second clinic validation]
+  C7 --> P6
+  C12 --> P6

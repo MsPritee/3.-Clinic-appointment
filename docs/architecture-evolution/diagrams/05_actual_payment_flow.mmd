@@ -1,0 +1,22 @@
+sequenceDiagram
+  actor Recep as Receptionist
+  participant UI as PaymentModal
+  participant API as POST invoices/{id}/payments
+  participant IDEM as idempotency_keys
+  participant S as billing.record_payment FOR UPDATE
+  participant DB as payments invoices audit notifications
+  Recep->>UI: amount method reference
+  UI->>API: POST + Idempotency-Key UUID
+  API->>IDEM: reserve clinic scope payment:sha256
+  alt replay
+    IDEM-->>API: cached response original payment
+    API-->>UI: no second payment
+  else acquired
+    API->>S: eligibility + lock + balance check
+    S->>DB: INSERT payment receipt_number recalc invoice
+    S->>DB: audit payment.recorded + patient notice
+    API->>IDEM: complete response_json
+    DB-->>API: COMMIT single transaction
+    API-->>UI: InvoiceOut + payment identity
+  end
+  UI->>API: GET receipt by payment_id

@@ -1,0 +1,15 @@
+sequenceDiagram
+  actor C as Client
+  participant DEP as deps.py
+  participant DB as app.begin_request_context ledger
+  participant T as tenancy.resolve_clinic
+  participant RLS as PostgreSQL policies
+  C->>DEP: Bearer v2 token + cf_ctx proof
+  DEP->>DB: verify sid ctx nonce; insert ledger row user kind clinic NULL
+  DEP->>DEP: set_user_context GUC
+  DEP->>T: active membership check for path clinic
+  T->>DB: proposed begin_clinic_context (NOT YET IMPLEMENTED)
+  T->>RLS: set_clinic_context GUC (dual-write)
+  DEP->>RLS: query WHERE clinic_id = context; policies currently read GUCs
+  Note over RLS: trusted getters exist but ZERO policies use them
+  RLS-->>C: tenant-scoped rows

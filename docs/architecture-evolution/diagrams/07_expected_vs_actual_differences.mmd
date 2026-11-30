@@ -1,0 +1,20 @@
+flowchart LR
+  subgraph EXPECTED[Expected]
+    EW1[Clinic A Website] --> EPUB[Public Clinic API]
+    EW2[Clinic B Website] --> EPUB
+    ESTAF[Separate Staff App] --> ESTAFFAPI[Staff API]
+    EPLAT[Platform Admin App] --> EADMIN[Admin API]
+    EPUB --> ECORE[Core modules]
+    ESTAFFAPI --> ECORE
+    EADMIN --> ECORE
+    ECORE --> EDB[(Single DB RLS)]
+  end
+  subgraph ACTUAL[Actual]
+    AW[One SPA /c/:slug standalone mode] --> APUB[public router]
+    AAPP[One SPA /app and /platform] --> ATENANT[clinics/{id} router]
+    AAPP --> APLAT[platform router]
+    APUB --> ACORE[One FastAPI app shared services]
+    ATENANT --> ACORE
+    APLAT --> ACORE
+    ACORE --> ADB[(Single DB clinic-only RLS)]
+  end

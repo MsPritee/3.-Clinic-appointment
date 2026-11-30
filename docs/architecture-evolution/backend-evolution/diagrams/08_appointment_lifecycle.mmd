@@ -1,0 +1,13 @@
+stateDiagram-v2
+  [*] --> confirmed: booking (public/staff) 
+  [*] --> checked_in: walk-in skips confirmed
+  confirmed --> checked_in: check_in (admin/reception)
+  checked_in --> in_progress: start (admin/reception/doctor)
+  in_progress --> completed: change_status complete (admin/doctor ONLY)
+  in_progress --> completed: queue done (admin/reception/doctor) DIVERGENCE
+  confirmed --> no_show: no_show or queue skip
+  checked_in --> no_show: no_show
+  confirmed --> cancelled: cancel explicit, invoice void if unpaid/partial
+  checked_in --> cancelled: cancel explicit
+  confirmed --> confirmed: reschedule explicit, new time
+  Note over completed: payment eligibility requires completed

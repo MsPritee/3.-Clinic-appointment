@@ -1,0 +1,14 @@
+sequenceDiagram
+  participant W as Clinic website
+  participant DB as Central DB
+  participant R as Reception /app/appointments
+  participant Doc as Doctor /app/queue
+  participant N as Notification centre
+  W->>DB: create_booking clinic_id from slug source=online
+  DB-->>N: notify_staff admin + receptionist in-app
+  R->>DB: GET clinics/{id}/appointments
+  DB-->>R: clinic-scoped appointments RLS + membership
+  R->>DB: check_in -> queue token
+  DB-->>Doc: GET queue doctor own entries
+  Doc->>DB: queue call/start/done -> appointment status
+  DB-->>N: queue_called notice to patient if portal user

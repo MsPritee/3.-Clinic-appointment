@@ -1,0 +1,27 @@
+sequenceDiagram
+  actor Patient
+  participant W as Clinic website /c/:slug
+  participant A as Public API get_anonymous_request_db
+  participant S as Services tenancy patients booking availability
+  participant D as PostgreSQL RLS + constraints
+  participant N as Outbox notifications
+  Patient->>W: Open /c/:slug
+  W->>A: GET /public/clinics/:slug
+  A->>D: public_clinic_profile(slug) DEFINER + set clinic GUC
+  D-->>A: public fields branding services doctors
+  A-->>W: ClinicPublic
+  W->>A: GET availability
+  A->>S: generate_slots(public=true)
+  S->>D: schedules exceptions occupied appointments
+  D-->>S: rows
+  S-->>A: SlotOut[]
+  A-->>W: AvailabilityResponse
+  W->>A: POST /book with idempotency key
+  A->>S: phone validation + find_or_create_patient
+  S->>D: INSERT patient if new + create_booking
+  D-->>S: reference or 23P01 SLOT_UNAVAILABLE
+  S->>D: invoice item history audit
+  S->>N: patient email + staff in-app notice
+  S->>D: COMMIT
+  A-->>W: AppointmentOut 201 incl patient invoice queue
+  W-->>Patient: clinic-branded confirmation reference

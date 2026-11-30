@@ -1,0 +1,13 @@
+sequenceDiagram
+  actor Patient
+  participant UI as Patient portal
+  participant API as Tenant API
+  participant DB as PostgreSQL
+  Patient->>UI: Sign in patient role
+  UI->>API: GET clinics/{id}/appointments
+  API->>DB: WHERE patient_id = context.patient.id + RLS clinic
+  DB-->>UI: own appointments only
+  UI->>API: GET notifications + patient-impacts
+  API->>DB: user_id + clinic_id filters
+  DB-->>UI: own notifications and timing impacts
+  Note over Patient,DB: No anonymous track-by-reference endpoint

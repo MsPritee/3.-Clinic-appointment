@@ -1,0 +1,23 @@
+# 11 — Open Architecture Decisions (owner decisions required)
+
+Each decision below is a **proposal awaiting explicit owner approval**. No implementation has started.
+
+| ID | Decision | Evidence / why it matters | Options | Recommendation |
+|---|---|---|---|---|
+| OD-01 | Are independently branded clinic websites a **deployment** requirement (separate hosts/themes) or is the data-driven standalone mode acceptable? | One SPA with `/c/:slug` + `standalone=1` and allowlisted `returnTo` (`standalone.ts:26-46`, `PublicLayout.tsx:22-55`); only `Clinic 1` exists | (a) keep shared SPA; (b) config-driven per-domain builds | Confirm target before Phase 6; backend APIs already support both |
+| OD-02 | Approve breaking change: replace full `AppointmentOut` with minimal `PublicBookingConfirmation` on `POST /book`? | 46 fields returned, 8 used (`public.py:167`, `schemas/appointment.py:45-64`, Sunrise `publicApi.ts:170-194`) | (a) minimal projection now; (b) additive opt-in field | Approve minimal projection; coordinate Sunrise two-file update |
+| OD-03 | Implement zero-grant `clinicflow_public` role + definer booking operation now or defer to security Phase 3? | No such role; anonymous session + clinic GUC writes patients/appointments (`deps.py:244-251`, `public.py:180-198`) | (a) now with Phase 1; (b) defer | Depends on OD-04; if Phase 1 hardening is required, do together |
+| OD-04 | Sequencing of trusted-identity migration relative to public boundary rework | Getters exist but zero policies use them; `begin_clinic_context` absent; worker/public contexts missing (`f0a7c3b91e46`, migration grep) | (a) public boundary first, then R4 flip; (b) flip first (unsafe) | Public boundary + lifecycle wiring first, then flip with dual-write |
+| OD-05 | Patient verification channel for tracking | No OTP/SMS provider; email-only outbox; simulated adapter labelled (`notifications.py:397-460`) | (a) simulated adapter now + real provider later; (b) portal auth (impossible for `user_id=NULL` public patients) | Simulated adapter behind swappable interface; no paid service without approval |
+| OD-06 | Persist phone recipients in `notification_outbox`? | `recipient_email NOT NULL` (`models/platform.py:92`) | (a) schema change for phone recipient; (b) masked recipient string in new table | Prefer dedicated tracking delivery table or masked simulated row; owner decision |
+| OD-07 | Include `queue_number` in tracking response? | Sequential capacity hint; useful for patient "where am I" | (a) include only when called/in_progress; (b) omit entirely | Omit initially; add after privacy review |
+| OD-08 | Define tracking token TTL / attempt limits / rate limits | No enforced per-route limits today (`main.py:62-63`, `rate_limit.py:248` unused) | Propose 5-min verification, 15-min tracking token, 5 code attempts | Owner sets final numbers and abuse thresholds |
+| OD-09 | Receptionist `complete` permission | `change_status` excludes; queue `done` allows (`booking.py:616` vs `queue.py:94-99,143-154`); UI inconsistent | (a) forbid everywhere; (b) allow everywhere | Decide clinical-completion policy, then unify registry |
+| OD-10 | Cash payment authorization model | Cash is enum with immediate `succeeded` (`billing.py:352`) | (a) two-step with admin attestation; (b) keep single-step desk record | Recommend two-step for financial integrity |
+| OD-11 | Refund state machine and idempotency key format | `Refund` has no idempotency/lock (`billing.py:402-472`) | Reuse `IdempotencyKey` with `refund:{sha256(payment_id:caller_key)}` | Approve proposal; decide whether to add `pending→completed` Refund status |
+| OD-12 | Rate-limit store and numbers | In-memory buckets, production-only middleware, spoofable `X-API-Key` (`rate_limit.py:96-117`) | (a) in-process configurable; (b) shared store (requires approval) | Short-term configurable in-process; before multi-instance, approve shared store |
+| OD-13 | What does `/ready` "public" probe mean? | `health.py:293-310` hard-coded unavailable; no public DSN/role exists | (a) introduce public role/DSN and probe; (b) remove public check, scope readiness to deployed capabilities | Decide definition before implementing probe |
+| OD-14 | Restore disposable DB for DB-backed verification | `:55432` no listener; prior DB attempts timed out (`_err.txt`) | Owner to make environment available | Blocking item for any migration/testing phase |
+| OD-15 | Multi-clinic Phase 6 ownership | Only `Clinic 1` website exists; no Clinic B/C | Who builds second branded site/domain? | Needed before acceptance criteria can be met |
+
+No decision has been made by this assessment.
