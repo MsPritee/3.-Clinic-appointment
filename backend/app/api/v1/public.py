@@ -9,7 +9,6 @@ from app.api.deps import get_anonymous_request_db
 from app.core.time import local_date
 from app.models.catalog import Doctor, DoctorService, Service
 from app.models.clinic import ClinicBranch
-from app.models.enums import AppointmentSource
 from app.schemas.appointment import AppointmentOut, PublicBookingRequest
 from app.schemas.clinic import (
     BranchOut,
@@ -20,8 +19,7 @@ from app.schemas.clinic import (
 )
 from app.schemas.scheduling import AvailabilityResponse
 from app.services.availability import clinic_settings, generate_slots
-from app.services.booking import create_booking
-from app.services.patients import find_or_create_patient
+from app.services.public_bookings import create_public_booking
 from app.services.tenancy import PublicClinic, get_public_clinic
 
 router = APIRouter(prefix="/public", tags=["Public"])
@@ -171,23 +169,5 @@ def book(
     payload: PublicBookingRequest,
     db: Session = Depends(get_anonymous_request_db),
 ) -> AppointmentOut:
-    clinic = get_public_clinic(db, slug)
-    patient = find_or_create_patient(
-        db,
-        clinic,
-        full_name=payload.patient_name,
-        phone=payload.phone,
-        email=str(payload.email) if payload.email else None,
-    )
-    return create_booking(
-        db,
-        clinic,
-        doctor_id=payload.doctor_id,
-        service_id=payload.service_id,
-        start_at=payload.start_at,
-        patient=patient,
-        source=AppointmentSource.online,
-        actor_user_id=None,
-        idempotency_key=payload.idempotency_key,
-        public=True,
-    )
+    result, _clinic = create_public_booking(db, slug, payload)
+    return result

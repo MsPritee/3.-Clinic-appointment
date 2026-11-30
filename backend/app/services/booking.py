@@ -2,7 +2,8 @@ import hashlib
 import uuid
 from datetime import datetime, timedelta
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload, selectinload
 
@@ -176,8 +177,34 @@ def add_to_queue(db: Session, clinic: Clinic, appointment: Appointment) -> Queue
     return entry
 
 
-def _request_hash(*parts: str) -> str:
-    return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()
+def _booking_request_hash(
+    clinic_id: uuid.UUID,
+    doctor_id: uuid.UUID,
+    service_id: uuid.UUID,
+    start_at: datetime,
+    patient_full_name: str | None,
+    patient_phone: str | None,
+    patient_email: str | None,
+) -> str:
+    """Hash the stable booking fields only (IR-08 / design §7.6.4).
+
+    The patient id is deliberately excluded: for an anonymous booking the patient
+    row is allocated by the booking itself, so a resolved patient id must not
+    influence the idempotency hash.
+    """
+    return hashlib.sha256(
+        "|".join(
+            (
+                str(clinic_id),
+                str(doctor_id),
+                str(service_id),
+                start_at.isoformat(),
+                (patient_full_name or "").strip(),
+                patient_phone or "",
+                (patient_email or "").strip().lower(),
+            )
+        ).encode("utf-8")
+    ).hexdigest()
 
 
 def _booking_idempotency_scope(clinic: Clinic) -> str:
@@ -228,6 +255,52 @@ def _idempotent_existing(
     return None
 
 
+def _acquire_booking_lock(db: Session, clinic_id: uuid.UUID, idempotency_key: str) -> None:
+    """Acquire the transaction-scoped booking idempotency advisory lock.
+
+    IR-08 / design §7.6: the advisory lock serializes every request carrying the
+    same ``(clinic, key)`` pair for the life of the transaction, including the
+    case where no idempotency row exists yet.
+    """
+    db.execute(
+        text("SELECT pg_advisory_xact_lock(hashtextextended(:lock_key, 0))"),
+        {
+            "lock_key": (
+                f"booking:{clinic_id}:{hashlib.sha256(idempotency_key.encode('utf-8')).hexdigest()}"
+            ),
+        },
+    )
+
+
+def _store_idempotency(
+    db: Session,
+    *,
+    clinic: Clinic,
+    key: str,
+    request_hash: str,
+    response_json: dict,
+    status_code: int,
+) -> bool:
+    """Store an idempotency response with ``ON CONFLICT DO NOTHING`` (§7.6).
+
+    Returns ``True`` when the row was inserted and ``False`` when a concurrent
+    writer already committed the same ``(scope, key)`` pair.
+    """
+    result = db.execute(
+        pg_insert(IdempotencyKey)
+        .values(
+            scope=_booking_idempotency_scope(clinic),
+            key=_booking_idempotency_key(key),
+            request_hash=request_hash,
+            response_json=response_json,
+            status_code=status_code,
+            expires_at=utcnow() + timedelta(days=1),
+        )
+        .on_conflict_do_nothing(index_elements=["scope", "key"])
+    )
+    return bool(result.rowcount)
+
+
 def create_booking(
     db: Session,
     clinic: Clinic,
@@ -242,15 +315,17 @@ def create_booking(
     idempotency_key: str | None = None,
     public: bool = False,
 ) -> AppointmentOut:
-    request_hash = _request_hash(
-        str(doctor_id),
-        str(service_id),
-        start_at.isoformat(),
-        str(patient.id),
+    request_hash = _booking_request_hash(
+        clinic.id,
+        doctor_id,
+        service_id,
+        start_at,
         patient.full_name,
-        patient.phone or "",
-        source.value,
+        patient.phone,
+        patient.email,
     )
+    if idempotency_key:
+        _acquire_booking_lock(db, clinic.id, idempotency_key)
     existing = _idempotent_existing(db, clinic, idempotency_key, request_hash)
     if existing is not None:
         return appointment_out(db, existing, clinic)
@@ -340,16 +415,25 @@ def create_booking(
         },
     )
     if idempotency_key:
-        db.add(
-            IdempotencyKey(
-                scope=_booking_idempotency_scope(clinic),
-                key=_booking_idempotency_key(idempotency_key),
-                request_hash=request_hash,
-                response_json={"appointment_id": str(appointment.id)},
-                status_code=201,
-                expires_at=utcnow() + timedelta(days=1),
-            )
+        stored = _store_idempotency(
+            db,
+            clinic=clinic,
+            key=idempotency_key,
+            request_hash=request_hash,
+            response_json={"appointment_id": str(appointment.id)},
+            status_code=201,
         )
+        if not stored:
+            # IR-08 / design §7.6: the advisory lock is the primary serializer;
+            # a lost insert is retried once by replaying the committed response.
+            db.rollback()
+            existing = _idempotent_existing(db, clinic, idempotency_key, request_hash)
+            if existing is None:
+                raise ConflictError(
+                    "IDEMPOTENCY_CONFLICT",
+                    "This idempotency key could not be resolved after a conflict.",
+                )
+            return appointment_out(db, existing, clinic)
     db.commit()
     appointment = _load_appointment(db, clinic.id, appointment.id)
     return appointment_out(db, appointment, clinic)

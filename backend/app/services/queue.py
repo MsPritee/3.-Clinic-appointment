@@ -98,7 +98,9 @@ def queue_action(
     }:
         raise ForbiddenError("Your role cannot manage the queue.")
     entry = get_queue_entry(db, context.clinic_id, entry_id)
-    if context.role == MembershipRole.doctor and entry.doctor_id != context.doctor_id:
+    if context.role == MembershipRole.doctor and (
+        context.doctor is None or entry.doctor_id != context.doctor.id
+    ):
         raise NotFoundError("Queue entry not found.")
     if action not in QUEUE_TRANSITIONS:
         raise ConflictError("INVALID_QUEUE_ACTION", "Unknown queue action.")

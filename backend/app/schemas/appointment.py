@@ -64,6 +64,26 @@ class AppointmentOut(BaseModel):
     queue: QueueMini | None = None
 
 
+class PublicBookingConfirmation(BaseModel):
+    """Minimal, patient-facing confirmation returned by the v2 public API.
+
+    Deliberately excludes patient PII, internal identifiers, invoice and queue
+    objects. Values are derived from the persisted appointment and the
+    server-resolved clinic, never from untrusted frontend input.
+    """
+
+    reference: str
+    status: str
+    start_at: datetime
+    end_at: datetime
+    timezone: str
+    fee_minor: int
+    currency: str
+    doctor_name: str
+    service_name: str
+    clinic_name: str
+
+
 class StatusHistoryOut(ORMModel):
     id: uuid.UUID
     from_status: str | None

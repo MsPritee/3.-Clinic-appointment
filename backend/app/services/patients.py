@@ -1,3 +1,4 @@
+import re
 import uuid
 from datetime import date
 
@@ -18,6 +19,22 @@ def normalize_phone(phone: str | None) -> str | None:
         return None
     cleaned = "".join(ch for ch in phone.strip() if ch.isdigit() or ch == "+")
     return cleaned or None
+
+
+_INDIAN_MOBILE = re.compile(r"^[6-9]\d{9}$")
+
+
+def validate_phone_for_clinic(phone: str, clinic: object) -> None:
+    """Enforce Indian mobile numbers only for INR clinics; other tenants keep the generic 6-32 rule."""
+    if getattr(clinic, "currency", None) != "INR":
+        return
+    compact = phone.strip().replace(" ", "").replace("-", "")
+    if compact.startswith("+91"):
+        compact = compact[3:]
+    elif len(compact) == 12 and compact.startswith("91"):
+        compact = compact[2:]
+    if not _INDIAN_MOBILE.fullmatch(compact):
+        raise ValueError("Enter a valid 10-digit Indian mobile number starting with 6, 7, 8 or 9.")
 
 
 def find_patient(

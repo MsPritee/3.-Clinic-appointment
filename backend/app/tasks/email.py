@@ -33,7 +33,8 @@ class FileEmailSender(EmailSender):
 
 class ConsoleEmailSender(EmailSender):
     def send(self, to: str, subject: str, body: str) -> None:
-        logger.info("EMAIL to=%s subject=%s body=%s", to, subject, body)
+        # AF-14: never log the delivery body, which can carry raw auth tokens.
+        logger.info("EMAIL to=%s subject=%s", to, subject)
 
 
 def get_email_sender() -> EmailSender:

@@ -1,4 +1,5 @@
 import os
+import uuid
 from pathlib import Path
 
 import psycopg
@@ -43,6 +44,17 @@ AUTH_DATABASE_URL = os.environ.get(
     "postgresql+psycopg://clinicflow_auth:test-auth-password@127.0.0.1:55432/clinicflow_rls_test",
 )
 AUTH_ROLE_NAME = "clinicflow_auth"
+AUTH_WORKER_DATABASE_URL = os.environ.get(
+    "TEST_AUTH_WORKER_DATABASE_URL",
+    "postgresql+psycopg://clinicflow_auth_worker:test-auth-worker-password@127.0.0.1:55432/clinicflow_rls_test",
+)
+AUTH_WORKER_ROLE_NAME = "clinicflow_auth_worker"
+# A1.1: zero-grant public principal used only by privilege-boundary tests.
+PUBLIC_DATABASE_URL = os.environ.get(
+    "TEST_PUBLIC_DATABASE_URL",
+    "postgresql+psycopg://clinicflow_public:test-public-password-2026@127.0.0.1:55432/clinicflow_rls_test",
+)
+PUBLIC_ROLE_NAME = "clinicflow_public"
 
 
 def _assert_disposable(url_string: str, env_name: str) -> URL:
@@ -71,6 +83,8 @@ _admin_url = _assert_disposable(ADMIN_DATABASE_URL, "TEST_DATABASE_URL")
 _runtime_url = _assert_disposable(RUNTIME_DATABASE_URL, "TEST_RUNTIME_DATABASE_URL")
 _platform_url = _assert_disposable(PLATFORM_DATABASE_URL, "TEST_PLATFORM_DATABASE_URL")
 _auth_url = _assert_disposable(AUTH_DATABASE_URL, "TEST_AUTH_DATABASE_URL")
+_auth_worker_url = _assert_disposable(AUTH_WORKER_DATABASE_URL, "TEST_AUTH_WORKER_DATABASE_URL")
+_public_url = _assert_disposable(PUBLIC_DATABASE_URL, "TEST_PUBLIC_DATABASE_URL")
 
 if (
     len(
@@ -79,13 +93,16 @@ if (
             _runtime_url.database,
             _platform_url.database,
             _auth_url.database,
+            _auth_worker_url.database,
+            _public_url.database,
         }
     )
     != 1
 ):
     raise RuntimeError(
-        "TEST_DATABASE_URL, TEST_RUNTIME_DATABASE_URL, TEST_PLATFORM_DATABASE_URL "
-        "and TEST_AUTH_DATABASE_URL must point at the same database"
+        "TEST_DATABASE_URL, TEST_RUNTIME_DATABASE_URL, TEST_PLATFORM_DATABASE_URL, "
+        "TEST_AUTH_DATABASE_URL, TEST_AUTH_WORKER_DATABASE_URL and "
+        "TEST_PUBLIC_DATABASE_URL must point at the same database"
     )
 if _admin_url.username == _runtime_url.username:
     raise RuntimeError(
@@ -119,11 +136,44 @@ if _auth_url.username in {
     )
 if not _auth_url.password:
     raise RuntimeError("TEST_AUTH_DATABASE_URL must include a password")
+if _auth_worker_url.username != AUTH_WORKER_ROLE_NAME:
+    raise RuntimeError(
+        "TEST_AUTH_WORKER_DATABASE_URL must use the dedicated "
+        f"{AUTH_WORKER_ROLE_NAME!r} role created by the AF-14 central outbox migration"
+    )
+if _auth_worker_url.username in {
+    _admin_url.username,
+    _runtime_url.username,
+    _platform_url.username,
+    _auth_url.username,
+}:
+    raise RuntimeError(
+        "The central authentication worker credential must be distinct from the "
+        "migration, runtime, platform and auth roles"
+    )
+if not _auth_worker_url.password:
+    raise RuntimeError("TEST_AUTH_WORKER_DATABASE_URL must include a password")
+if _public_url.username != PUBLIC_ROLE_NAME:
+    raise RuntimeError(
+        "TEST_PUBLIC_DATABASE_URL must use the dedicated "
+        f"{PUBLIC_ROLE_NAME!r} role created by the A1.1 migration"
+    )
+if _public_url.username in {
+    _admin_url.username,
+    _runtime_url.username,
+    _platform_url.username,
+    _auth_url.username,
+    _auth_worker_url.username,
+}:
+    raise RuntimeError("The public credential must be distinct from all other roles")
+if not _public_url.password:
+    raise RuntimeError("TEST_PUBLIC_DATABASE_URL must include a password")
 
 ADMIN_ROLE = _admin_url.username or ""
 RUNTIME_ROLE = _runtime_url.username or ""
 PLATFORM_ROLE = _platform_url.username or ""
 AUTH_ROLE = _auth_url.username or ""
+AUTH_WORKER_ROLE = _auth_worker_url.username or ""
 
 # The application engine is built from DATABASE_URL at import time. It must be
 # the restricted runtime URL, never the migration/admin URL.
@@ -142,6 +192,15 @@ os.environ["DATABASE_PLATFORM_PASSWORD"] = _platform_url.password or ""
 # role; the application only ever sees DATABASE_AUTH_URL.
 os.environ["DATABASE_AUTH_URL"] = AUTH_DATABASE_URL
 os.environ["DATABASE_AUTH_PASSWORD"] = _auth_url.password or ""
+# Central authentication outbox delivery uses a dedicated least-privilege role.
+# The migration reads the password to create/rotate the role; the application
+# only ever sees DATABASE_AUTH_WORKER_URL.
+os.environ["DATABASE_AUTH_WORKER_URL"] = AUTH_WORKER_DATABASE_URL
+os.environ["DATABASE_AUTH_WORKER_PASSWORD"] = _auth_worker_url.password or ""
+# A1.1: dedicated zero-grant public credential. It is used only by the privilege
+# tests; public HTTP routes remain on the runtime credential until A1.2.
+os.environ["DATABASE_PUBLIC_URL"] = PUBLIC_DATABASE_URL
+os.environ["DATABASE_PUBLIC_PASSWORD"] = _public_url.password or ""
 os.environ.setdefault("ENVIRONMENT", "test")
 os.environ.setdefault("SECRET_KEY", "test-secret-key-not-used-in-production")
 
@@ -149,9 +208,11 @@ from app.cli import seed  # noqa: E402
 from app.db.session import (  # noqa: E402
     SessionLocal,
     create_auth_session,
+    create_auth_worker_session,
     create_platform_session,
     engine,
     get_auth_engine,
+    get_auth_worker_engine,
     get_platform_engine,
 )
 from app.main import app  # noqa: E402
@@ -183,10 +244,20 @@ if _auth_engine.url.username != AUTH_ROLE:
 if _auth_engine.url.username in {RUNTIME_ROLE, PLATFORM_ROLE}:
     raise RuntimeError("Authentication engine must never reuse another credential")
 
+_auth_worker_engine = get_auth_worker_engine()
+if _auth_worker_engine.url.username != AUTH_WORKER_ROLE:
+    raise RuntimeError(
+        "Central authentication worker engine is not bound to the dedicated role: "
+        f"expected {AUTH_WORKER_ROLE!r}, got {_auth_worker_engine.url.username!r}"
+    )
+if _auth_worker_engine.url.username in {RUNTIME_ROLE, PLATFORM_ROLE, AUTH_ROLE}:
+    raise RuntimeError("Central authentication worker engine must never reuse another credential")
+
 admin_engine = create_engine(
     ADMIN_DATABASE_URL,
     pool_pre_ping=True,
     future=True,
+    hide_parameters=True,
     isolation_level="READ COMMITTED",
 )
 AdminSessionLocal = sessionmaker(
@@ -271,6 +342,12 @@ def auth_role() -> str:
     return AUTH_ROLE
 
 
+@pytest.fixture(scope="session")
+def auth_worker_role() -> str:
+    """Name of the dedicated central authentication outbox worker role."""
+    return AUTH_WORKER_ROLE
+
+
 @pytest.fixture()
 def rls_enabled(admin_db: Session) -> bool:
     """Check if RLS is enabled on the test database."""
@@ -326,6 +403,17 @@ def platform_db() -> Session:
 def auth_db() -> Session:
     """Session on the dedicated authentication credential (F1 only)."""
     session = create_auth_session()
+    try:
+        yield session
+    finally:
+        session.rollback()
+        session.close()
+
+
+@pytest.fixture()
+def auth_worker_db() -> Session:
+    """Session on the dedicated central authentication outbox worker role."""
+    session = create_auth_worker_session()
     try:
         yield session
     finally:
@@ -408,6 +496,11 @@ def login(client: TestClient, email: str) -> dict:
     assert response.status_code == 200, response.text
     payload = response.json()
     payload["headers"] = {"Authorization": f"Bearer {payload['access_token']}"}
+    payload["cf_ctx"] = client.cookies.get("cf_ctx")
+    # Keep a dedicated client bound to this identity's session cookies so that
+    # tests exercising multiple users/tenants do not share (and overwrite) a
+    # single TestClient's cookie jar.
+    payload["client"] = client
     return payload
 
 
@@ -446,3 +539,71 @@ def clinic_base(identity: dict, slug: str = "sunrise") -> str:
         clinic["clinic_id"] for clinic in identity["clinics"] if clinic["clinic_slug"] == slug
     )
     return f"/api/v1/clinics/{clinic_id}"
+
+
+def establish_trusted_context(db: Session, admin_db: Session, user_id) -> None:
+    """Establish a real A2.0 ledger context for a user on ``db``.
+
+    Used by tests that call trusted-identity helpers/F11-F15 directly instead of
+    through HTTP routes. Two proof-bound contexts are established because a
+    commit may return the connection to the pool and a subsequent query can run
+    on another backend; the second establishment lands on the current backend.
+    No assertion is weakened: this replaces forgeable GUC-only setup.
+    """
+    import secrets
+    from datetime import timedelta
+
+    from app.core.security import hash_token, utcnow
+    from app.db.session import end_trusted_context, set_trusted_user_context
+
+    # B-6: release any open transaction on this Session before cleanup. The
+    # definer deletes by session id on an independent autocommit connection; if
+    # the caller still holds an uncommitted ledger row (e.g. from a previous
+    # re-establishment) that DELETE waits on the caller's own row lock. Rolling
+    # back first makes the helper safe to call repeatedly, without changing any
+    # production teardown path or weakening a security assertion.
+    db.rollback()
+    end_trusted_context(db)  # clear any rows left by a previous test on shared backends
+    auth_db = create_auth_session()
+    try:
+        password_hash = admin_db.execute(
+            text("SELECT password_hash FROM users WHERE id = :u"), {"u": str(user_id)}
+        ).scalar_one()
+        raw_token = f"a21b-{uuid.uuid4().hex}"
+        context_raw = secrets.token_urlsafe(32)
+        row = (
+            auth_db.execute(
+                text(
+                    "SELECT session_id FROM app.auth_create_session("
+                    ":u, :th, :ctx, :pw, :exp, :ua, :ip)"
+                ),
+                {
+                    "u": str(user_id),
+                    "th": hash_token(raw_token),
+                    "ctx": context_raw,
+                    "pw": password_hash,
+                    "exp": utcnow() + timedelta(days=1),
+                    "ua": "pytest-a21b",
+                    "ip": None,
+                },
+            )
+            .mappings()
+            .one()
+        )
+        auth_db.commit()
+    finally:
+        auth_db.close()
+    nonce = secrets.token_urlsafe(16)
+    db.execute(
+        text("SELECT app.begin_request_context(:s, :c, :n)"),
+        {"s": row["session_id"], "c": context_raw, "n": nonce},
+    )
+    # Cache artifacts so the after_begin hook re-establishes (and revalidates)
+    # context after every commit/pool change instead of leaving stale rows.
+    set_trusted_user_context(db, row["session_id"], context_raw, nonce)
+    db.commit()
+    # Trigger a real query so the A2.3-prep after_begin hook establishes a ledger
+    # row on the current backend; callers may immediately invoke definer helpers
+    # that require an existing user context.
+    db.execute(text("SELECT app.trusted_user_id()")).scalar_one()
+

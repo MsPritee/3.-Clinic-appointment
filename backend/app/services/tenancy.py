@@ -1,16 +1,23 @@
+import logging
 import uuid
 from dataclasses import dataclass
 
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session, joinedload
 
-from app.core.errors import ForbiddenError, NotFoundError
-from app.db.session import set_clinic_context
+from app.core.errors import NotFoundError
+from app.db.session import (
+    TRUSTED_CONTEXT_KEY,
+    set_clinic_context,
+    set_trusted_clinic_context,
+)
 from app.models.catalog import Doctor, Patient
 from app.models.clinic import Clinic, ClinicMembership, ClinicSettings
 from app.models.enums import ClinicStatus, MembershipRole, MembershipStatus
 from app.models.identity import User
 from app.schemas.auth import ClinicAccess
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -125,6 +132,18 @@ def get_public_clinic(db: Session, slug: str) -> PublicClinic:
     )
 
 
+def _clinic_resolution_not_found(
+    user_id: uuid.UUID, clinic_id: uuid.UUID, reason: str
+) -> NotFoundError:
+    # Internal diagnostic only; client response is intentionally generic and
+    # indistinguishable for nonexistent/unauthorized clinic contexts.
+    logger.info(
+        "clinic_context_resolution_denied",
+        extra={"user_id": str(user_id), "clinic_id": str(clinic_id), "reason": reason},
+    )
+    return NotFoundError()
+
+
 def resolve_clinic(
     db: Session, user: User, clinic_id: uuid.UUID, *, allow_suspended: bool = False
 ) -> ClinicContext:
@@ -138,15 +157,19 @@ def resolve_clinic(
         )
     ).scalar_one_or_none()
     if membership is None:
-        raise ForbiddenError("You are not a member of this clinic.")
-    clinic = membership.clinic
-    if clinic.status != ClinicStatus.active and not allow_suspended:
-        raise ForbiddenError("This clinic is currently suspended.")
+        # Covers nonexistent clinic, non-member, or inactive/revoked membership
+        # without revealing which condition applied.
+        raise _clinic_resolution_not_found(user.id, clinic_id, "membership_unavailable")
 
-    # Membership and clinic status are validated above. Only now is the
-    # URL-provided clinic id accepted as RLS context, so the profile queries
-    # below (and every later tenant query) are scoped to this clinic.
+    clinic = membership.clinic
+    # Apply clinic context for validation against RLS-protected rows, but clear it
+    # on any failure so no trusted tenant context remains for an unvalidated
+    # membership/context.
     set_clinic_context(db, clinic.id)
+
+    if clinic.status != ClinicStatus.active and not allow_suspended:
+        set_clinic_context(db, None)
+        raise _clinic_resolution_not_found(user.id, clinic_id, "clinic_unavailable")
 
     doctor = None
     patient = None
@@ -157,7 +180,8 @@ def resolve_clinic(
             )
         ).scalar_one_or_none()
         if doctor is None:
-            raise ForbiddenError("Your doctor profile is not active in this clinic.")
+            set_clinic_context(db, None)
+            raise _clinic_resolution_not_found(user.id, clinic_id, "doctor_profile_unavailable")
     if membership.role == MembershipRole.patient:
         patient = db.execute(
             select(Patient).where(
@@ -167,7 +191,23 @@ def resolve_clinic(
             )
         ).scalar_one_or_none()
         if patient is None:
-            raise ForbiddenError("Your patient profile is not active in this clinic.")
+            set_clinic_context(db, None)
+            raise _clinic_resolution_not_found(user.id, clinic_id, "patient_profile_unavailable")
+
+    # A2.3-prep: only after every membership/profile check succeeds may the
+    # validated user context be bound to this clinic in the trusted ledger.
+    # GUC dual-write above is retained for the current RLS policies.
+    trusted = db.info.get(TRUSTED_CONTEXT_KEY)
+    if trusted is not None:
+        nonce = trusted["nonce"]
+        db.execute(
+            text("SELECT app.begin_clinic_context(:c, :n)"),
+            {"c": clinic.id, "n": nonce},
+        )
+        set_trusted_clinic_context(db, clinic.id, nonce)
+
+    # All authorization/membership/profile checks passed; clinic remains the
+    # trusted RLS context for subsequent tenant-scoped queries.
     return ClinicContext(
         user=user,
         clinic=clinic,

@@ -76,12 +76,18 @@ def _expect_rls_denial(exc: DBAPIError) -> None:
     ), message
 
 
-def test_policy_inventory_is_29_and_audit_is_clinic_only(db: Session) -> None:
-    # 30 policies before 0.1; only platform_admin_read_self is dropped.
+def test_policy_inventory_is_33_and_audit_is_clinic_only(db: Session) -> None:
+    # Live catalog at head a23c00000001 (and after A2.2 Group 1 cutover) has 33
+    # policies: the 31 counted by the earlier slice-0.1/AF-14 baseline plus
+    # impact_isolation and notification_read_isolation added by
+    # f0a7c3b91e4c_m4_availability_operations.py. The previous assertion of
+    # 31 was stale (undercounted the two M4 availability policies). Group 1
+    # cutover does not change the policy count (DROP + CREATE of the same 4
+    # names). See A2.2_GROUP1_PRE_IMPLEMENTATION_GATE_REPORT.md section 3.
     count = db.execute(
         text("SELECT count(*) FROM pg_policies WHERE schemaname = 'public'")
     ).scalar_one()
-    assert count == 29
+    assert count == 33
 
     policy = db.execute(
         text(
@@ -178,14 +184,16 @@ def test_platform_admin_null_clinic_audit_write_fails_closed(
 
 
 def test_f11_still_works_after_grant_revocation(
-    db: Session, db_owner: dict, db_platform_admin: dict
+    db: Session, admin_db: Session, db_owner: dict, db_platform_admin: dict
 ) -> None:
     # F11 remains on the runtime credential for /auth/me. F12 moved to the
     # dedicated platform credential in 0.2 and is covered there.
     _set_context(db, user_id=db_platform_admin["user_id"])
+    conftest.establish_trusted_context(db, admin_db, db_platform_admin["user_id"])
     assert db.execute(text("SELECT app.is_platform_admin()")).scalar_one() is True
 
     _set_context(db, user_id=db_owner["user_id"])
+    conftest.establish_trusted_context(db, admin_db, db_owner["user_id"])
     assert db.execute(text("SELECT app.is_platform_admin()")).scalar_one() is False
     db.rollback()
 

@@ -210,20 +210,26 @@ class TestPlatformCredentialBehaviour:
     def test_f12_accepts_admin_and_rejects_non_admin(
         self, platform_db: Session, admin_db: Session
     ) -> None:
-        _set_context(platform_db, _user_id(admin_db, OWNER))
+        owner_id = _user_id(admin_db, OWNER)
+        _set_context(platform_db, owner_id)
+        conftest.establish_trusted_context(platform_db, admin_db, owner_id)
         with pytest.raises(DBAPIError) as exc:
             platform_db.execute(text("SELECT app.assert_platform_admin()"))
         assert getattr(exc.value.orig, "sqlstate", None) == "42501"
         platform_db.rollback()
 
-        _set_context(platform_db, _user_id(admin_db, PLATFORM))
+        platform_id = _user_id(admin_db, PLATFORM)
+        _set_context(platform_db, platform_id)
+        conftest.establish_trusted_context(platform_db, admin_db, platform_id)
         platform_db.execute(text("SELECT app.assert_platform_admin()"))
         platform_db.rollback()
 
     def test_f13_f14_return_platform_aggregates(
         self, platform_db: Session, admin_db: Session
     ) -> None:
-        _set_context(platform_db, _user_id(admin_db, PLATFORM))
+        platform_id = _user_id(admin_db, PLATFORM)
+        _set_context(platform_db, platform_id)
+        conftest.establish_trusted_context(platform_db, admin_db, platform_id)
         clinics = platform_db.execute(
             text("SELECT * FROM app.platform_clinic_overview(now() - interval '30 days')")
         ).mappings().all()

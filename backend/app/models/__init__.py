@@ -3,13 +3,20 @@ from app.models.billing import Invoice, InvoiceItem, Payment, Refund
 from app.models.catalog import Doctor, DoctorService, Patient, Service
 from app.models.clinic import Clinic, ClinicBranch, ClinicCounter, ClinicMembership, ClinicSettings
 from app.models.identity import AuthSession, AuthToken, PlatformAdmin, User
-from app.models.platform import AuditLog, IdempotencyKey, Notification, NotificationOutbox
-from app.models.scheduling import DoctorSchedule, ScheduleException
+from app.models.platform import (
+    AuditLog,
+    IdempotencyKey,
+    Notification,
+    NotificationOutbox,
+    NotificationRead,
+)
+from app.models.scheduling import AvailabilityImpact, DoctorSchedule, ScheduleException
 
 __all__ = [
     "Appointment",
     "AppointmentStatusHistory",
     "AuditLog",
+    "AvailabilityImpact",
     "AuthSession",
     "AuthToken",
     "Clinic",
@@ -25,6 +32,7 @@ __all__ = [
     "InvoiceItem",
     "Notification",
     "NotificationOutbox",
+    "NotificationRead",
     "Patient",
     "Payment",
     "PlatformAdmin",

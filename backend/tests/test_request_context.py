@@ -19,7 +19,9 @@ tokens here are minted directly with the application's ``create_access_token``.
 
 import os
 import re
+import secrets
 import uuid
+from datetime import timedelta
 from pathlib import Path
 
 import pytest
@@ -35,12 +37,13 @@ from app.api.deps import (
     get_request_db,
 )
 from app.core.config import settings
-from app.core.security import create_access_token
+from app.core.security import create_access_token, hash_token, utcnow
 from app.db.session import (
     CLINIC_CONTEXT_GUC,
     USER_CONTEXT_GUC,
     RLSSession,
     SessionLocal,
+    create_auth_session,
     create_request_session,
     set_clinic_context,
     set_user_context,
@@ -76,10 +79,48 @@ def _clinic_id(admin_db: Session, slug: str) -> str:
     )
 
 
-def _token(email: str, admin_db: Session) -> tuple[str, str]:
+def _token(email: str, admin_db: Session) -> tuple[str, str, str]:
     user_id = _user_id(admin_db, email)
-    token, _ = create_access_token(uuid.UUID(user_id))
-    return token, user_id
+    auth_db = create_auth_session()
+    try:
+        password_hash = auth_db.execute(
+            text("SELECT password_hash FROM app.auth_credential_for_login(:email)"),
+            {"email": email},
+        ).scalar_one()
+        context_raw = secrets.token_urlsafe(32)
+        token_hash = hash_token(secrets.token_urlsafe(48))
+        expires_at = utcnow() + timedelta(days=30)
+        row = (
+            auth_db.execute(
+                text(
+                    "SELECT session_id, context_raw FROM app.auth_create_session("
+                    ":user_id, :token_hash, :context_raw, :password_hash, "
+                    ":expires_at, :user_agent, :ip)"
+                ),
+                {
+                    "user_id": uuid.UUID(user_id),
+                    "token_hash": token_hash,
+                    "context_raw": context_raw,
+                    "password_hash": password_hash,
+                    "expires_at": expires_at,
+                    "user_agent": "pytest",
+                    "ip": None,
+                },
+            )
+            .mappings()
+            .one()
+        )
+        auth_db.commit()
+        assert str(row["context_raw"]) == context_raw
+        session_id = uuid.UUID(str(row["session_id"]))
+    finally:
+        auth_db.close()
+    token, _ = create_access_token(uuid.UUID(user_id), session_id, context_raw)
+    return token, user_id, context_raw
+
+
+def _cookies(context_raw: str) -> dict[str, str]:
+    return {"cf_ctx": context_raw}
 
 
 def _headers(token: str) -> dict[str, str]:
@@ -132,10 +173,14 @@ class TestRequestSession:
     def test_tenant_dependencies_receive_real_session(
         self, probe_app: TestClient, admin_db: Session
     ) -> None:
-        token, user_id = _token("owner@sunrise.demo", admin_db)
+        token, user_id, context_raw = _token("owner@sunrise.demo", admin_db)
         clinic_id = _clinic_id(admin_db, "sunrise")
 
-        response = probe_app.get(f"/probe/{clinic_id}", headers=_headers(token))
+        response = probe_app.get(
+            f"/probe/{clinic_id}",
+            headers=_headers(token),
+            cookies=_cookies(context_raw),
+        )
 
         assert response.status_code == 200, response.text
         payload = response.json()
@@ -195,19 +240,21 @@ class TestIdentityFailsClosed:
 
     def test_unknown_user_token_is_rejected(self, client: TestClient, admin_db: Session) -> None:
         clinic_id = _clinic_id(admin_db, "sunrise")
-        token, _ = create_access_token(uuid.uuid4())
-        response = client.get(
-            f"/api/v1/clinics/{clinic_id}/services", headers=_headers(token)
-        )
+        token, _ = create_access_token(uuid.uuid4(), uuid.uuid4(), secrets.token_urlsafe(32))
+        response = client.get(f"/api/v1/clinics/{clinic_id}/services", headers=_headers(token))
         assert response.status_code == 401
 
     def test_identity_comes_from_token_subject(
         self, probe_app: TestClient, admin_db: Session
     ) -> None:
-        token, user_id = _token("owner@sunrise.demo", admin_db)
+        token, user_id, context_raw = _token("owner@sunrise.demo", admin_db)
         clinic_id = _clinic_id(admin_db, "sunrise")
 
-        response = probe_app.get(f"/probe/{clinic_id}", headers=_headers(token))
+        response = probe_app.get(
+            f"/probe/{clinic_id}",
+            headers=_headers(token),
+            cookies=_cookies(context_raw),
+        )
 
         assert response.status_code == 200
         assert response.json()["user_setting"] == user_id
@@ -220,45 +267,76 @@ class TestIdentityFailsClosed:
 
 class TestClinicContextFailsClosed:
     def test_cross_clinic_url_is_denied(self, client: TestClient, admin_db: Session) -> None:
-        token, _ = _token("owner@sunrise.demo", admin_db)
+        token, _, context_raw = _token("owner@sunrise.demo", admin_db)
         lakeside_id = _clinic_id(admin_db, "lakeside")
 
         response = client.get(
-            f"/api/v1/clinics/{lakeside_id}/patients", headers=_headers(token)
+            f"/api/v1/clinics/{lakeside_id}/patients",
+            headers=_headers(token),
+            cookies=_cookies(context_raw),
         )
 
-        assert response.status_code == 403
+        assert response.status_code == 404
+        assert response.json() == {
+            "error": {
+                "code": "NOT_FOUND",
+                "message": "The requested resource was not found.",
+                "details": {},
+            }
+        }
 
     def test_unknown_clinic_url_is_denied(self, client: TestClient, admin_db: Session) -> None:
-        token, _ = _token("owner@sunrise.demo", admin_db)
+        token, _, context_raw = _token("owner@sunrise.demo", admin_db)
 
         response = client.get(
-            f"/api/v1/clinics/{uuid.uuid4()}/services", headers=_headers(token)
+            f"/api/v1/clinics/{uuid.uuid4()}/services",
+            headers=_headers(token),
+            cookies=_cookies(context_raw),
         )
 
-        assert response.status_code == 403
+        assert response.status_code == 404
+        assert response.json() == {
+            "error": {
+                "code": "NOT_FOUND",
+                "message": "The requested resource was not found.",
+                "details": {},
+            }
+        }
 
     def test_platform_admin_without_membership_is_denied(
         self, client: TestClient, admin_db: Session
     ) -> None:
-        token, _ = _token("platform@clinicflow.dev", admin_db)
+        token, _, context_raw = _token("platform@clinicflow.dev", admin_db)
         sunrise_id = _clinic_id(admin_db, "sunrise")
 
         response = client.get(
-            f"/api/v1/clinics/{sunrise_id}/services", headers=_headers(token)
+            f"/api/v1/clinics/{sunrise_id}/services",
+            headers=_headers(token),
+            cookies=_cookies(context_raw),
         )
 
-        assert response.status_code == 403
+        assert response.status_code == 404
+        assert response.json() == {
+            "error": {
+                "code": "NOT_FOUND",
+                "message": "The requested resource was not found.",
+                "details": {},
+            }
+        }
 
     def test_member_reaches_authorized_records(self, client: TestClient, admin_db: Session) -> None:
-        token, _ = _token("owner@sunrise.demo", admin_db)
+        token, _, context_raw = _token("owner@sunrise.demo", admin_db)
         sunrise_id = _clinic_id(admin_db, "sunrise")
 
         services = client.get(
-            f"/api/v1/clinics/{sunrise_id}/services", headers=_headers(token)
+            f"/api/v1/clinics/{sunrise_id}/services",
+            headers=_headers(token),
+            cookies=_cookies(context_raw),
         )
         patients = client.get(
-            f"/api/v1/clinics/{sunrise_id}/patients", headers=_headers(token)
+            f"/api/v1/clinics/{sunrise_id}/patients",
+            headers=_headers(token),
+            cookies=_cookies(context_raw),
         )
 
         assert services.status_code == 200, services.text
@@ -269,14 +347,22 @@ class TestClinicContextFailsClosed:
         other = client.get(
             f"/api/v1/clinics/{_clinic_id(admin_db, 'lakeside')}/patients",
             headers=_headers(token),
+            cookies=_cookies(context_raw),
         )
-        assert other.status_code == 403
+        assert other.status_code == 404
+        assert other.json() == {
+            "error": {
+                "code": "NOT_FOUND",
+                "message": "The requested resource was not found.",
+                "details": {},
+            }
+        }
 
     def test_context_survives_http_request_boundaries(
         self, client: TestClient, admin_db: Session
     ) -> None:
-        sunrise_token, _ = _token("owner@sunrise.demo", admin_db)
-        lakeside_token, _ = _token("owner@lakeside.demo", admin_db)
+        sunrise_token, _, sunrise_ctx = _token("owner@sunrise.demo", admin_db)
+        lakeside_token, _, lakeside_ctx = _token("owner@lakeside.demo", admin_db)
         sunrise_id = _clinic_id(admin_db, "sunrise")
         lakeside_id = _clinic_id(admin_db, "lakeside")
 
@@ -285,6 +371,7 @@ class TestClinicContextFailsClosed:
                 client.get(
                     f"/api/v1/clinics/{sunrise_id}/patients",
                     headers=_headers(sunrise_token),
+                    cookies=_cookies(sunrise_ctx),
                 ).status_code
                 == 200
             )
@@ -292,6 +379,7 @@ class TestClinicContextFailsClosed:
                 client.get(
                     f"/api/v1/clinics/{lakeside_id}/patients",
                     headers=_headers(lakeside_token),
+                    cookies=_cookies(lakeside_ctx),
                 ).status_code
                 == 200
             )
@@ -299,14 +387,19 @@ class TestClinicContextFailsClosed:
                 client.get(
                     f"/api/v1/clinics/{lakeside_id}/patients",
                     headers=_headers(sunrise_token),
+                    cookies=_cookies(sunrise_ctx),
                 ).status_code
                 == 403
             )
 
     def test_auth_me_uses_request_session(self, client: TestClient, admin_db: Session) -> None:
-        token, _ = _token("owner@sunrise.demo", admin_db)
+        token, _, context_raw = _token("owner@sunrise.demo", admin_db)
 
-        response = client.get("/api/v1/auth/me", headers=_headers(token))
+        response = client.get(
+            "/api/v1/auth/me",
+            headers=_headers(token),
+            cookies=_cookies(context_raw),
+        )
 
         assert response.status_code == 200, response.text
         payload = response.json()
@@ -316,7 +409,7 @@ class TestClinicContextFailsClosed:
     def test_auth_me_exposes_scoped_doctor_profile(
         self, client: TestClient, admin_db: Session
     ) -> None:
-        token, user_id = _token("dr.rao@sunrise.demo", admin_db)
+        token, user_id, context_raw = _token("dr.rao@sunrise.demo", admin_db)
         expected_doctor = str(
             admin_db.execute(
                 text(
@@ -331,7 +424,11 @@ class TestClinicContextFailsClosed:
             ).scalar_one()
         )
 
-        response = client.get("/api/v1/auth/me", headers=_headers(token))
+        response = client.get(
+            "/api/v1/auth/me",
+            headers=_headers(token),
+            cookies=_cookies(context_raw),
+        )
 
         assert response.status_code == 200, response.text
         clinics = response.json()["clinics"]
@@ -453,6 +550,7 @@ class TestTransactionContext:
             pool_size=1,
             max_overflow=0,
             future=True,
+            hide_parameters=True,
             isolation_level="READ COMMITTED",
         )
         TestSession = sessionmaker(
@@ -485,9 +583,7 @@ class TestTransactionContext:
                 set_user_context(third, lakeside_user_id)
                 set_clinic_context(third, lakeside_id)
                 pid_third = third.execute(text("SELECT pg_backend_pid()")).scalar_one()
-                lakeside_visible = third.execute(
-                    text("SELECT count(*) FROM patients")
-                ).scalar_one()
+                lakeside_visible = third.execute(text("SELECT count(*) FROM patients")).scalar_one()
                 sunrise_visible = third.execute(
                     text("SELECT count(*) FROM patients WHERE clinic_id = :clinic_id"),
                     {"clinic_id": sunrise_id},
@@ -503,9 +599,7 @@ class TestTransactionContext:
         assert sunrise_visible == 0
 
     def test_no_parameterised_set_local_remains(self) -> None:
-        pattern = re.compile(
-            r"SET\s+LOCAL\s+app\.current_(?:user|clinic)_id\s*=\s*:"
-        )
+        pattern = re.compile(r"SET\s+LOCAL\s+app\.current_(?:user|clinic)_id\s*=\s*:")
         for relative in ("app/db/session.py", "app/db/rls.py"):
             source = (BACKEND_DIR / relative).read_text(encoding="utf-8")
             assert not pattern.search(source), relative

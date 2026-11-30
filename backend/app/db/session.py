@@ -1,3 +1,5 @@
+import logging
+import secrets
 import threading
 import uuid
 from collections.abc import Generator
@@ -15,12 +17,31 @@ engine = create_engine(
     pool_size=10,
     max_overflow=20,
     future=True,
+    # IR-10 / O7: never emit bound values (tokens, hashes, proofs, passwords)
+    # in SQLAlchemy statement logs or exception messages.
+    hide_parameters=True,
     # Enable statement-level RLS variable isolation
     isolation_level="READ COMMITTED",
 )
 
 USER_CONTEXT_GUC = "app.current_user_id"
 CLINIC_CONTEXT_GUC = "app.current_clinic_id"
+
+logger = logging.getLogger(__name__)
+
+# A2.3-prep: memory-only proof artifacts cached on the request-scoped Session.
+# Never logged, serialized or persisted. The raw proof stays only in this dict.
+TRUSTED_CONTEXT_KEY = "trusted_context"
+TRUSTED_PIDS_KEY = "trusted_pids"
+# B-3: exact (backend_pid, nonce) pairs this Session established. These are the
+# only values ever passed to the nonce-bound cleanup definer; they are generated
+# in-process and never come from client input.
+TRUSTED_LEDGER_KEYS_KEY = "trusted_ledger_keys"
+TRUSTED_CLEANUP_OVERFLOW_KEY = "trusted_cleanup_overflow"
+# Retained when a cleanup attempt fails, so a later call can retry with the same
+# server-side identifiers instead of silently losing them.
+TRUSTED_CLEANUP_PENDING_KEY = "trusted_cleanup_pending"
+MAX_CLEANUP_KEYS = 64
 
 
 def normalise_uuid(value: uuid.UUID | str | None) -> str:
@@ -56,6 +77,176 @@ def _set_local(connection: Connection | Session, name: str, value: str) -> None:
     )
 
 
+def _record_backend_pid(session: Session) -> None:
+    """Remember every PostgreSQL backend on which this session cached context."""
+    pid = session.execute(text("SELECT pg_backend_pid()")).scalar_one()
+    session.info.setdefault(TRUSTED_PIDS_KEY, set()).add(int(pid))
+
+
+def record_cleanup_identity(
+    session: Session, connection: Connection | Session, nonce: str
+) -> None:
+    """Track a successfully established ledger identity for scoped cleanup.
+
+    ``nonce`` must be generated in-process by the caller of
+    ``app.begin_request_context``; it is never accepted from HTTP headers,
+    cookies, request bodies, JWTs or any other client-controlled source. Only the
+    exact ``(backend_pid, nonce)`` pairs recorded here are passed to
+    ``app.end_request_contexts``, so a concurrent request sharing the same session
+    id cannot be affected by this request's teardown.
+
+    The set is capped at ``MAX_CLEANUP_KEYS``. On overflow the additional ledger
+    row is left to its bounded TTL (<= 5 minutes); the overflow is recorded and an
+    explicit sanitized warning is emitted. No identifier value is logged and no
+    cleanup result is ever overstated. Authorization remains fail-closed because
+    the trusted getters are independent of this tracking set.
+    """
+    keys = session.info.setdefault(TRUSTED_LEDGER_KEYS_KEY, set())
+    pid = int(connection.execute(text("SELECT pg_backend_pid()")).scalar_one())
+    key = (pid, nonce)
+    if key in keys:
+        return
+    if len(keys) >= MAX_CLEANUP_KEYS:
+        session.info[TRUSTED_CLEANUP_OVERFLOW_KEY] = True
+        logger.warning(
+            "trusted context cleanup key limit reached (%d); additional context "
+            "will rely on bounded TTL (no identifiers logged)",
+            MAX_CLEANUP_KEYS,
+        )
+        return
+    keys.add(key)
+
+
+def set_trusted_user_context(
+    session: Session, session_id: uuid.UUID | str, proof: str, nonce: str
+) -> None:
+    """Cache the validated proof artifacts for re-establishment on new backends.
+
+    Call only AFTER ``app.begin_request_context`` has successfully validated the
+    proof. The proof and nonce live exclusively in memory on this Session.
+    """
+    _record_backend_pid(session)  # before caching, so the first transaction is not re-entered
+    # B-3: the caller has just completed begin_request_context successfully, so
+    # this nonce identifies a real ledger row that must be cleanable at teardown.
+    record_cleanup_identity(session, session, nonce)
+    session.info[TRUSTED_CONTEXT_KEY] = {
+        "session_id": str(session_id),
+        "proof": proof,
+        "nonce": nonce,
+        "clinic_id": None,
+    }
+
+
+def set_trusted_clinic_context(
+    session: Session, clinic_id: uuid.UUID | str, nonce: str
+) -> None:
+    """Cache a validated clinic binding on an already trusted user context."""
+    context = session.info.get(TRUSTED_CONTEXT_KEY)
+    if context is None:
+        raise RuntimeError("clinic context requires an established user context")
+    context["clinic_id"] = str(clinic_id)
+    context["nonce"] = nonce
+
+
+def clear_trusted_clinic_context(session: Session) -> None:
+    context = session.info.get(TRUSTED_CONTEXT_KEY)
+    if context is not None:
+        context["clinic_id"] = None
+
+
+def end_trusted_context(session: Session) -> None:
+    """Delete only the ledger rows this Session itself established.
+
+    B-3: cleanup is a nonce-bound bearer capability. ``app.end_request_contexts``
+    receives the session id plus the exact ``(backend_pid, nonce)`` pairs recorded
+    by :func:`record_cleanup_identity`; rows belonging to a concurrent request on
+    the same session have different nonces and are never matched. The legacy
+    session-wide ``app.end_session_contexts`` is intentionally not called here.
+
+    Failure policy: the cached context is removed before cleanup so the cleanup
+    statement cannot re-trigger the ``after_begin`` establishment hook. The
+    tracked key set is retained when cleanup fails and an explicit diagnostic is
+    emitted; callers may retry before closing the Session. If they do not, the
+    bounded ledger TTL (<= 5 minutes) is the documented fallback. Authorization
+    is unaffected and remains fail-closed. Cleanup errors never mask the original
+    request outcome and never name a nonce or other identifier.
+    """
+    context = session.info.get(TRUSTED_CONTEXT_KEY)
+    pending = session.info.get(TRUSTED_CLEANUP_PENDING_KEY)
+    if context is None and not pending:
+        session.info.pop(TRUSTED_LEDGER_KEYS_KEY, None)
+        session.info.pop(TRUSTED_CLEANUP_OVERFLOW_KEY, None)
+        return
+
+    if context is not None:
+        session_id = context["session_id"]
+        keys = set(session.info.get(TRUSTED_LEDGER_KEYS_KEY) or ())
+        overflow = bool(session.info.get(TRUSTED_CLEANUP_OVERFLOW_KEY))
+        # Remove the cached artifacts first so the cleanup statement's transaction
+        # cannot trigger a fresh re-establishment via the after_begin hook.
+        session.info.pop(TRUSTED_CONTEXT_KEY, None)
+        session.info.pop(TRUSTED_PIDS_KEY, None)
+    else:
+        # A previous attempt failed; retry with the retained identifiers.
+        session_id = pending["session_id"]
+        keys = set(pending["keys"])
+        overflow = bool(pending["overflow"])
+
+    if not keys:
+        logger.warning(
+            "trusted context cleanup skipped: no tracked ledger keys; "
+            "bounded TTL fallback applies"
+        )
+        return
+
+    ordered = sorted(keys)  # deterministic (pid, nonce) ordering
+    nonces = [nonce for _, nonce in ordered]
+    pids = [pid for pid, _ in ordered]
+    params = {"s": session_id, "n": nonces, "p": pids}
+    try:
+        # Constructed inside try so even a transient driver/statement failure is
+        # handled by the retry policy below.
+        statement = text("SELECT app.end_request_contexts(:s, :n, :p)")
+        bind = session.get_bind()
+        if isinstance(bind, Engine):
+            # Independent autocommit connection: cleanup must persist even when
+            # the request transaction is later rolled back, and it must never
+            # commit the request's own business writes.
+            with bind.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
+                deleted = conn.execute(statement, params).scalar_one()
+        else:  # pragma: no cover - sessions in this app are Engine-bound
+            deleted = session.execute(statement, params).scalar_one()
+        # Tracking is cleared only after a confirmed successful cleanup.
+        session.info.pop(TRUSTED_LEDGER_KEYS_KEY, None)
+        session.info.pop(TRUSTED_CLEANUP_OVERFLOW_KEY, None)
+        session.info.pop(TRUSTED_CLEANUP_PENDING_KEY, None)
+        if overflow:
+            logger.warning(
+                "trusted context cleanup completed, but the tracked key limit "
+                "was reached; some context may rely on bounded TTL"
+            )
+        logger.debug("trusted context cleanup removed %d ledger row(s)", deleted)
+    except Exception as exc:  # cleanup must not mask the original request outcome
+        # Retain a retryable record; never discard or misreport these identifiers.
+        session.info[TRUSTED_CLEANUP_PENDING_KEY] = {
+            "session_id": session_id,
+            "keys": sorted(keys),
+            "overflow": overflow,
+        }
+        sqlstate = getattr(getattr(exc, "orig", None), "sqlstate", None)
+        if sqlstate == "42883":  # undefined_function — new app against old DB
+            logger.error(
+                "trusted context cleanup function unavailable; tracked keys "
+                "retained; bounded TTL fallback applies"
+            )
+        else:
+            logger.warning(
+                "trusted context cleanup failed: %s; tracked keys retained; "
+                "bounded TTL fallback applies",
+                type(exc).__name__,
+            )
+
+
 class RLSSession(Session):
     """Session that replays request-scoped RLS context on every transaction.
 
@@ -78,6 +269,41 @@ def _replay_rls_context(session: Session, transaction: Any, connection: Connecti
         return
     _set_local(connection, USER_CONTEXT_GUC, context.get("user_id") or "")
     _set_local(connection, CLINIC_CONTEXT_GUC, context.get("clinic_id") or "")
+
+
+@event.listens_for(RLSSession, "after_begin")
+def _reestablish_trusted_context(
+    session: Session, transaction: Any, connection: Connection
+) -> None:
+    """Revalidate and re-establish trusted ledger context on each new backend.
+
+    Uses the supplied raw Connection so no recursive Session transaction is
+    started. Nested transactions (savepoints) are skipped. Both definer calls
+    re-validate the session proof, expiry, revocation, user status and (for
+    clinic context) active membership; no old ledger state is copied.
+    """
+    if getattr(transaction, "nested", False):
+        return
+    context = session.info.get(TRUSTED_CONTEXT_KEY)
+    if context is None:
+        return
+    nonce = secrets.token_urlsafe(16)
+    connection.execute(
+        text("SELECT app.begin_request_context(:s, :c, :n)"),
+        {"s": context["session_id"], "c": context["proof"], "n": nonce},
+    )
+    # Track this backend's nonce immediately after successful revalidation, before
+    # any clinic binding can fail, so every established user row remains cleanable.
+    record_cleanup_identity(session, connection, nonce)
+    clinic_id = context.get("clinic_id")
+    if clinic_id is not None:
+        connection.execute(
+            text("SELECT app.begin_clinic_context(:c, :n)"),
+            {"c": clinic_id, "n": nonce},
+        )
+    context["nonce"] = nonce
+    pid = connection.execute(text("SELECT pg_backend_pid()")).scalar_one()
+    session.info.setdefault(TRUSTED_PIDS_KEY, set()).add(int(pid))
 
 
 SessionLocal = sessionmaker(
@@ -126,6 +352,7 @@ def get_platform_engine() -> Engine:
                 pool_size=5,
                 max_overflow=10,
                 future=True,
+                hide_parameters=True,
                 isolation_level="READ COMMITTED",
             )
             _platform_engine_url = url
@@ -202,6 +429,7 @@ def get_auth_engine() -> Engine:
                 pool_size=2,
                 max_overflow=3,
                 future=True,
+                hide_parameters=True,
                 isolation_level="READ COMMITTED",
             )
             _auth_engine_url = url
@@ -247,6 +475,87 @@ def create_auth_session() -> Session:
     return factory()
 
 
+class AuthWorkerDatabaseNotConfigured(RuntimeError):
+    """Raised when central authentication delivery runs without a worker URL.
+
+    The message deliberately contains neither the DSN nor any credential.
+    """
+
+
+_auth_worker_engine: Engine | None = None
+_auth_worker_engine_url: str | None = None
+_auth_worker_session_factory: sessionmaker | None = None
+_auth_worker_lock = threading.Lock()
+
+
+def get_auth_worker_engine() -> Engine:
+    """Return the lazily built central authentication outbox worker engine.
+
+    The DSN comes only from ``settings.database_auth_worker_url`` and must use
+    the dedicated ``clinicflow_auth_worker`` role. A missing value fails closed;
+    it never falls back to the tenant runtime engine, because that credential
+    must not see central authentication messages. The URL is never logged or
+    included in an exception message.
+    """
+    global _auth_worker_engine, _auth_worker_engine_url, _auth_worker_session_factory
+    url = (settings.database_auth_worker_url or "").strip()
+    if not url:
+        raise AuthWorkerDatabaseNotConfigured(
+            "DATABASE_AUTH_WORKER_URL is not configured; central authentication "
+            "delivery is disabled."
+        )
+    with _auth_worker_lock:
+        if _auth_worker_engine is None or _auth_worker_engine_url != url:
+            if _auth_worker_engine is not None:
+                _auth_worker_engine.dispose()
+            _auth_worker_engine = create_engine(
+                url,
+                pool_pre_ping=True,
+                pool_size=2,
+                max_overflow=3,
+                future=True,
+                hide_parameters=True,
+                isolation_level="READ COMMITTED",
+            )
+            _auth_worker_engine_url = url
+            _auth_worker_session_factory = sessionmaker(
+                bind=_auth_worker_engine,
+                class_=RLSSession,
+                autoflush=False,
+                expire_on_commit=False,
+                future=True,
+            )
+        return _auth_worker_engine
+
+
+def reset_auth_worker_engine() -> None:
+    """Dispose and forget the central authentication worker engine."""
+    global _auth_worker_engine, _auth_worker_engine_url, _auth_worker_session_factory
+    with _auth_worker_lock:
+        if _auth_worker_engine is not None:
+            _auth_worker_engine.dispose()
+        _auth_worker_engine = None
+        _auth_worker_engine_url = None
+        _auth_worker_session_factory = None
+
+
+def create_auth_worker_session() -> Session:
+    """Open a session on the dedicated central authentication worker credential.
+
+    The session carries no tenant context and must never be used for
+    clinic-scoped work. Row-level security restricts it to central
+    ``password_reset`` / ``email_verification`` outbox rows.
+    """
+    get_auth_worker_engine()
+    factory = _auth_worker_session_factory
+    if factory is None:  # pragma: no cover - guarded by get_auth_worker_engine
+        raise AuthWorkerDatabaseNotConfigured(
+            "DATABASE_AUTH_WORKER_URL is not configured; central authentication "
+            "delivery is disabled."
+        )
+    return factory()
+
+
 def set_user_context(db: Session, user_id: uuid.UUID | str | None) -> None:
     """Set the authenticated user for the current request on ``db``.
 
@@ -287,6 +596,8 @@ def get_db() -> Generator[Session, None, None]:
         db.rollback()
         raise
     finally:
+        db.rollback()
+        end_trusted_context(db)
         db.close()
 
 
@@ -309,12 +620,19 @@ def create_request_session(
         db.rollback()
         raise
     finally:
-        # Close always rolls back; the explicit rollback makes the contract
-        # visible and clears transaction-local GUCs before pool check-in.
+        # A2.3: release the request transaction before cleaning up, so a ledger
+        # row written on this backend is not left uncommitted and cannot block
+        # the independent autocommit delete. The login/refresh/logout flows
+        # establish a proof-bound context via establish_response_context(), so
+        # the same cross-backend cleanup used by authenticated requests is
+        # required here on every exit path (success and exception).
         try:
             db.rollback()
         finally:
-            db.close()
+            try:
+                end_trusted_context(db)
+            finally:
+                db.close()
 
 
 def create_platform_request_session(

@@ -94,6 +94,22 @@ def test_booking_payment_and_refund_flow(client, owner):
     assert detail.status_code == 200
     assert detail.json()["history"]
 
+    # Checkout requires a completed appointment (Milestone 3 contract). Drive the
+    # visit through the existing authorized status workflow rather than forcing
+    # a status directly in the database.
+    for action, expected in (
+        ("check_in", "checked_in"),
+        ("start", "in_progress"),
+        ("complete", "completed"),
+    ):
+        transition = client.post(
+            f"{base}/appointments/{appointment['id']}/status/{action}",
+            headers=headers,
+            json={},
+        )
+        assert transition.status_code == 200, transition.text
+        assert transition.json()["status"] == expected
+
     invoice_id = appointment["invoice"]["id"]
     invoice = client.get(f"{base}/invoices/{invoice_id}", headers=headers).json()
     assert invoice["balance_minor"] == invoice["total_minor"]
@@ -281,7 +297,7 @@ def test_roles_and_tenant_isolation(client, owner, reception, doctor, patient, l
     base = clinic_base(owner)
     patient_base = clinic_base(patient)
 
-    patient_appointments = client.get(f"{patient_base}/appointments", headers=patient["headers"])
+    patient_appointments = client.get(f"{patient_base}/appointments", headers=patient["headers"], cookies={"cf_ctx": patient["cf_ctx"]})
     assert patient_appointments.status_code == 200
     items = patient_appointments.json()["items"]
     assert items
@@ -291,22 +307,25 @@ def test_roles_and_tenant_isolation(client, owner, reception, doctor, patient, l
     forbidden_payment = client.post(
         f"{patient_base}/invoices/{invoice_id}/payments",
         headers=patient["headers"],
+        cookies={"cf_ctx": patient["cf_ctx"]},
         json={"amount_minor": 100, "method": "cash"},
     )
     assert forbidden_payment.status_code == 403
 
-    doctor_payments = client.get(f"{clinic_base(doctor)}/payments", headers=doctor["headers"])
+    doctor_payments = client.get(f"{clinic_base(doctor)}/payments", headers=doctor["headers"], cookies={"cf_ctx": doctor["cf_ctx"]})
     assert doctor_payments.status_code == 403
 
     settings_update = client.put(
         f"{clinic_base(reception)}/settings",
         headers=reception["headers"],
+        cookies={"cf_ctx": reception["cf_ctx"]},
         json={"slot_granularity_minutes": 30},
     )
     assert settings_update.status_code == 403
 
-    other_tenant = client.get(clinic_base(lakeside_owner, "lakeside"), headers=owner_headers)
-    assert other_tenant.status_code == 403
+    other_tenant = client.get(clinic_base(lakeside_owner, "lakeside"), headers=owner_headers, cookies={"cf_ctx": owner["cf_ctx"]})
+    assert other_tenant.status_code == 404
+    assert other_tenant.json() == {"error": {"code": "NOT_FOUND", "message": "The requested resource was not found.", "details": {}}}
 
     no_token = client.get(f"{base}/appointments")
     assert no_token.status_code == 401
@@ -314,33 +333,38 @@ def test_roles_and_tenant_isolation(client, owner, reception, doctor, patient, l
 
 def test_platform_console_and_suspension(client, platform_admin, lakeside_owner):
     headers = platform_admin["headers"]
-    clinics = client.get("/api/v1/platform/clinics", headers=headers)
+    clinics = client.get("/api/v1/platform/clinics", headers=headers, cookies={"cf_ctx": platform_admin["cf_ctx"]})
     assert clinics.status_code == 200
     assert len(clinics.json()) == 2
-    stats = client.get("/api/v1/platform/stats", headers=headers)
+    stats = client.get("/api/v1/platform/stats", headers=headers, cookies={"cf_ctx": platform_admin["cf_ctx"]})
     assert stats.status_code == 200
     assert stats.json()["clinics_total"] == 2
 
     lakeside = next(item for item in clinics.json() if item["slug"] == "lakeside")
-    platform_clinic_access = client.get(clinic_base(lakeside_owner, "lakeside"), headers=headers)
-    assert platform_clinic_access.status_code == 403
+    platform_clinic_access = client.get(clinic_base(lakeside_owner, "lakeside"), headers=headers, cookies={"cf_ctx": platform_admin["cf_ctx"]})
+    assert platform_clinic_access.status_code == 404
+    assert platform_clinic_access.json() == {"error": {"code": "NOT_FOUND", "message": "The requested resource was not found.", "details": {}}}
 
     try:
         suspended = client.patch(
             f"/api/v1/platform/clinics/{lakeside['id']}/status",
             headers=headers,
+            cookies={"cf_ctx": platform_admin["cf_ctx"]},
             json={"status": "suspended", "reason": "pytest suspension"},
         )
         assert suspended.status_code == 200
         assert suspended.json()["status"] == "suspended"
         blocked = client.get(
-            clinic_base(lakeside_owner, "lakeside"), headers=lakeside_owner["headers"]
+            clinic_base(lakeside_owner, "lakeside"), headers=lakeside_owner["headers"],
+            cookies={"cf_ctx": lakeside_owner["cf_ctx"]},
         )
-        assert blocked.status_code == 403
+        assert blocked.status_code == 404
+        assert blocked.json() == {"error": {"code": "NOT_FOUND", "message": "The requested resource was not found.", "details": {}}}
     finally:
         restored = client.patch(
             f"/api/v1/platform/clinics/{lakeside['id']}/status",
             headers=headers,
+            cookies={"cf_ctx": platform_admin["cf_ctx"]},
             json={"status": "active"},
         )
         assert restored.status_code == 200
@@ -348,7 +372,8 @@ def test_platform_console_and_suspension(client, platform_admin, lakeside_owner)
 
     assert (
         client.get(
-            clinic_base(lakeside_owner, "lakeside"), headers=lakeside_owner["headers"]
+            clinic_base(lakeside_owner, "lakeside"), headers=lakeside_owner["headers"],
+            cookies={"cf_ctx": lakeside_owner["cf_ctx"]},
         ).status_code
         == 200
     )
@@ -368,7 +393,7 @@ def test_auth_refresh_and_logout(client, owner):
     missing = client.post("/api/v1/auth/refresh", headers={"Origin": "http://localhost:5173"})
     assert missing.status_code == 401
 
-    assert client.get("/api/v1/auth/me", headers=owner["headers"]).status_code == 200
+    assert client.get("/api/v1/auth/me", headers=owner["headers"]).status_code == 401
 
 
 def test_reports_and_dashboard(client, owner):

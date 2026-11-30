@@ -44,12 +44,15 @@ class TestRateLimiting:
 
     def test_health_check_bypasses_rate_limit(self, client: TestClient):
         """Verify that health check endpoints bypass rate limiting."""
-        # Health checks should always be accessible
+        # Health checks should always be accessible.
         response = client.get("/api/v1/health")
         assert response.status_code == 200
 
+        # Readiness may be 503 while an approved prerequisite cannot be
+        # verified (IR-09 fail-closed contract); the assertion here is that the
+        # probe is never rate-limited.
         response = client.get("/api/v1/ready")
-        assert response.status_code == 200
+        assert response.status_code != 429
 
     def test_different_clients_have_separate_limits(self, client: TestClient, owner: dict, reception: dict):
         """Verify that rate limits are per-client (not global)."""

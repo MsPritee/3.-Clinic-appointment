@@ -56,6 +56,23 @@ class Settings(BaseSettings):
     # means sign-in fails closed with 503; it never falls back to
     # ``database_url``, which is explicitly denied F1.
     database_auth_url: str = ""
+    # Dedicated credential for the central authentication outbox worker (AF-14).
+    # It must use the ``clinicflow_auth_worker`` role, which has no memberships,
+    # no BYPASSRLS and no access to tenant notifications. Empty means central
+    # authentication delivery is disabled and the worker fails closed; it never
+    # falls back to ``database_url``.
+    database_auth_worker_url: str = ""
+    # A1.1: dedicated zero-grant public credential. It exists so the migration can
+    # create the role and privilege tests can connect as it. Public routes still
+    # use the runtime credential until A1.2 is separately authorised; this value
+    # must never fall back to ``database_url``.
+    database_public_url: str = ""
+    database_public_password: str = ""
+    # Operator-declared PostgreSQL pooling mode (IR-09 / D-11). OD-8 = SESSION:
+    # only "session" pooling is approved. Empty means undeclared (accepted but
+    # production deployments must declare "session"). "transaction" and
+    # "statement" are rejected because they break request-context affinity.
+    database_pooling_mode: str = ""
     secret_key: str = "development-only-change-me-please-use-a-long-random-value"
     access_token_minutes: int = 15
     refresh_token_days: int = 7
@@ -63,7 +80,11 @@ class Settings(BaseSettings):
     cookie_secure: bool = False
     cookie_samesite: str = "lax"
     demo_password: str = "DemoPass123!"
-    sentry_dsn: str = ""
+    # Dedicated secret for encrypting auth-token outbox payloads (AF-14).
+    # Empty means derive from SECRET_KEY; never store the key in the database.
+    auth_outbox_key: str = ""
+    # Comma-separated, decryption-only key materials kept during rotation.
+    auth_outbox_previous_keys: str = ""
 
     def __init__(self, **data: object) -> None:
         super().__init__(**data)
@@ -100,6 +121,31 @@ class Settings(BaseSettings):
                 "Refusing to start: SECRET_KEY is too short. Configure a random "
                 f"signing secret of at least {_MIN_SECRET_LENGTH} characters."
             )
+
+    def validate_pooling_mode(self) -> None:
+        """Fail closed on an invalid declared pooling mode.
+
+        OD-8 = SESSION: only ``session`` pooling is approved. In production a
+        missing/empty declaration is also rejected (no silent fallback). Outside
+        production an empty declaration is accepted as "undeclared" for local
+        development, but any non-empty value other than ``session`` is rejected
+        everywhere.
+        """
+        declared = (self.database_pooling_mode or "").strip().lower()
+        if not self.is_production:
+            if declared and declared != "session":
+                raise RuntimeError(
+                    "Refusing to start: DATABASE_POOLING_MODE must be 'session' "
+                    "(or empty for undeclared local development)."
+                )
+            return
+        if declared != "session":
+            raise RuntimeError(
+                "Refusing to start: DATABASE_POOLING_MODE must be 'session' in "
+                "production. Empty, transaction, statement and unknown modes are "
+                "not permitted (OD-8 = SESSION)."
+            )
+        return
 
     @property
     def is_production(self) -> bool:

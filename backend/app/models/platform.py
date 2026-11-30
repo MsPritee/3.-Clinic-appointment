@@ -17,7 +17,7 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.base import Base, UUIDPrimaryKeyMixin
 from app.db.types import enum_column
-from app.models.enums import NotificationType, OutboxStatus
+from app.models.enums import NotificationDeliveryStatus, NotificationType, OutboxStatus
 
 
 class Notification(Base, UUIDPrimaryKeyMixin):
@@ -40,8 +40,42 @@ class Notification(Base, UUIDPrimaryKeyMixin):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
+    delivery_status: Mapped[NotificationDeliveryStatus] = mapped_column(
+        String(20), default=NotificationDeliveryStatus.delivered, nullable=False
+    )
+    dedupe_key: Mapped[str | None] = mapped_column(String(180), nullable=True)
+    delivered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     user: Mapped["User"] = relationship()  # noqa: F821
+
+
+class NotificationRead(Base, UUIDPrimaryKeyMixin):
+    """INSERT-only read-state for in-app notifications.
+
+    UPDATE on ``notifications`` is intentionally revoked from the tenant runtime
+    by an owner-approved security remediation, so read state is recorded here.
+    """
+
+    __tablename__ = "notification_reads"
+    __table_args__ = (
+        UniqueConstraint("user_id", "notification_id", name="uq_notification_read"),
+        Index("ix_notification_read_user", "user_id", "clinic_id"),
+    )
+
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    clinic_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("clinics.id", ondelete="CASCADE"), nullable=False
+    )
+    notification_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("notifications.id", ondelete="CASCADE"), nullable=False
+    )
+    read_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+    notification: Mapped["Notification"] = relationship()
 
 
 class NotificationOutbox(Base, UUIDPrimaryKeyMixin):

@@ -59,8 +59,8 @@ class TestRLSCrossClinicIsolation:
             f"/api/v1/clinics/{lakeside_id}/patients",
             headers={"Authorization": f"Bearer {owner['access_token']}"}
         )
-        # Should fail with 403 Forbidden (not member of that clinic)
-        assert lakeside_response.status_code == 403
+        # Should fail closed without leaking clinic/membership existence.
+        assert lakeside_response.status_code == 404
 
     def test_clinic_a_cannot_read_clinic_b_appointments(self, client: TestClient, owner: dict):
         """Verify Clinic A cannot read Clinic B's appointments."""
@@ -79,7 +79,7 @@ class TestRLSCrossClinicIsolation:
             f"/api/v1/clinics/{lakeside_id}/appointments",
             headers={"Authorization": f"Bearer {owner['access_token']}"}
         )
-        assert response.status_code == 403
+        assert response.status_code == 404
 
     def test_clinic_a_cannot_read_clinic_b_invoices(self, client: TestClient, owner: dict):
         """Verify Clinic A cannot read Clinic B's invoices."""
@@ -98,7 +98,7 @@ class TestRLSCrossClinicIsolation:
             f"/api/v1/clinics/{lakeside_id}/invoices",
             headers={"Authorization": f"Bearer {owner['access_token']}"}
         )
-        assert response.status_code == 403
+        assert response.status_code == 404
 
     def test_clinic_a_cannot_create_clinic_b_records(self, client: TestClient, owner: dict):
         """Verify Clinic A cannot create records for Clinic B."""
@@ -122,8 +122,8 @@ class TestRLSCrossClinicIsolation:
                 "email": "unauthorized@example.com",
             }
         )
-        # Should fail with 403 Forbidden
-        assert response.status_code == 403
+        # Should fail closed without leaking clinic/membership existence.
+        assert response.status_code == 404
 
     def test_clinic_a_cannot_modify_clinic_b_records(self, client: TestClient, owner: dict):
         """Verify Clinic A cannot modify Clinic B's records."""
@@ -274,7 +274,7 @@ class TestRLSConnectionPooling:
             f"/api/v1/clinics/{lakeside_id}/patients",
             headers={"Authorization": f"Bearer {owner['access_token']}"}
         )
-        assert response2.status_code == 403
+        assert response2.status_code == 404
 
         # Query sunrise again (should still work)
         response3 = client.get(

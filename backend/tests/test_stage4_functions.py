@@ -10,6 +10,7 @@ database with ``FORCE ROW LEVEL SECURITY`` enabled.
 """
 
 import hashlib
+import secrets
 import uuid
 
 import psycopg
@@ -63,6 +64,10 @@ def _token_hash(label: str) -> str:
     return hashlib.sha256(label.encode("utf-8")).hexdigest()
 
 
+def _context_raw() -> str:
+    return secrets.token_urlsafe(32)
+
+
 def _insert_session(admin_db, user_id: uuid.UUID, token_hash: str, *, expires_in_days: int = 7):
     # SR-02 Phase 0.6: the runtime credential no longer holds INSERT on
     # auth_sessions, so test fixtures seed refresh sessions through the
@@ -102,49 +107,61 @@ class TestStage4aPreLoginFunctions:
         ).fetchall()
         assert rows == []
 
-    def test_f2_records_last_login_through_guard_trigger(self, db, admin_db) -> None:
+    def test_f2_records_last_login_through_guard_trigger(self, auth_db, admin_db) -> None:
         user_id = _user_id(admin_db, OWNER)
-        _set_context(db, user_id=user_id)
-        db.execute(text("SELECT app.auth_record_login(:user_id)"), {"user_id": user_id})
-        value = db.execute(
+        _set_context(auth_db, user_id=user_id)
+        auth_db.execute(text("SELECT app.auth_record_login(:user_id)"), {"user_id": user_id})
+        auth_db.commit()
+        value = admin_db.execute(
             text("SELECT last_login_at FROM users WHERE id = :user_id"),
             {"user_id": user_id},
         ).scalar_one()
         assert value is not None
-        db.rollback()
+        auth_db.rollback()
 
-    def test_f2_does_not_reactivate_or_disable_accounts(self, db) -> None:
+    def test_f2_does_not_reactivate_or_disable_accounts(self, auth_db) -> None:
         # F2 only sets last_login_at for an existing active user; a stray id is
         # a no-op and never touches is_active or is_verified.
-        db.execute(
+        auth_db.execute(
             text("SELECT app.auth_record_login(:user_id)"),
             {"user_id": uuid.uuid4()},
         )
-        db.rollback()
+        auth_db.rollback()
 
 
 class TestStage4aSessionFunctions:
-    def test_f7_rotates_and_f8_revokes(self, db, admin_db) -> None:
+    def test_f7_rotates_and_f8_revokes(self, auth_db, admin_db) -> None:
         user_id = _user_id(admin_db, OWNER)
         old_hash = _token_hash(f"stage4-old-{uuid.uuid4()}")
         new_hash = _token_hash(f"stage4-new-{uuid.uuid4()}")
         third_hash = _token_hash(f"stage4-third-{uuid.uuid4()}")
 
         try:
-            _set_context(db, user_id=user_id)
+            _set_context(auth_db, user_id=user_id)
             _insert_session(admin_db, user_id, old_hash)
-            db.commit()
+            auth_db.commit()
 
-            row = db.execute(
-                text(
-                    "SELECT user_id, status FROM app.auth_rotate_session("
-                    ":old_hash, :new_hash, now() + interval '7 days', NULL, NULL)"
-                ),
-                {"old_hash": old_hash, "new_hash": new_hash},
-            ).mappings().one()
+            new_context_raw = _context_raw()
+            row = (
+                auth_db.execute(
+                    text(
+                        "SELECT user_id, status, session_id, new_context_raw "
+                        "FROM app.auth_rotate_session("
+                        ":old_hash, :new_hash, :new_context_raw, "
+                        "now() + interval '7 days', NULL, NULL)"
+                    ),
+                    {
+                        "old_hash": old_hash,
+                        "new_hash": new_hash,
+                        "new_context_raw": new_context_raw,
+                    },
+                )
+                .mappings()
+                .one()
+            )
             assert row["status"] == "ok"
             assert row["user_id"] == user_id
-            db.commit()
+            auth_db.commit()
 
             states = dict(
                 admin_db.execute(
@@ -158,15 +175,20 @@ class TestStage4aSessionFunctions:
             assert states[old_hash] is True, "the rotated token must be revoked"
             assert states[new_hash] is False, "the replacement token must be live"
 
-            reused = db.execute(
+            reused = auth_db.execute(
                 text(
                     "SELECT status FROM app.auth_rotate_session("
-                    ":old_hash, :third_hash, now() + interval '7 days', NULL, NULL)"
+                    ":old_hash, :third_hash, :new_context_raw, "
+                    "now() + interval '7 days', NULL, NULL)"
                 ),
-                {"old_hash": old_hash, "third_hash": third_hash},
+                {
+                    "old_hash": old_hash,
+                    "third_hash": third_hash,
+                    "new_context_raw": _context_raw(),
+                },
             ).scalar_one()
             assert reused == "reused"
-            db.commit()
+            auth_db.commit()
 
             live = admin_db.execute(
                 text(
@@ -177,71 +199,83 @@ class TestStage4aSessionFunctions:
             ).scalar_one()
             assert live == 0, "reuse must revoke every live session of the user"
         finally:
-            db.rollback()
+            auth_db.rollback()
             admin_db.execute(
                 text("DELETE FROM auth_sessions WHERE token_hash = ANY(:hashes)"),
                 {"hashes": [old_hash, new_hash, third_hash]},
             )
             admin_db.commit()
 
-    def test_f7_unknown_and_expired_statuses(self, db, admin_db) -> None:
+    def test_f7_unknown_and_expired_statuses(self, auth_db, admin_db) -> None:
         user_id = _user_id(admin_db, OWNER)
         unknown = _token_hash(f"stage4-unknown-{uuid.uuid4()}")
         expired = _token_hash(f"stage4-expired-{uuid.uuid4()}")
 
-        status = db.execute(
+        status = auth_db.execute(
             text(
                 "SELECT status FROM app.auth_rotate_session("
-                ":old_hash, :new_hash, now() + interval '7 days', NULL, NULL)"
+                ":old_hash, :new_hash, :new_context_raw, now() + interval '7 days', NULL, NULL)"
             ),
-            {"old_hash": unknown, "new_hash": _token_hash("unused")},
+            {
+                "old_hash": unknown,
+                "new_hash": _token_hash("unused"),
+                "new_context_raw": _context_raw(),
+            },
         ).scalar_one()
         assert status == "invalid"
 
         try:
-            _set_context(db, user_id=user_id)
+            _set_context(auth_db, user_id=user_id)
             _insert_session(admin_db, user_id, expired, expires_in_days=-1)
-            db.commit()
+            auth_db.commit()
 
-            status = db.execute(
+            status = auth_db.execute(
                 text(
                     "SELECT status FROM app.auth_rotate_session("
-                    ":old_hash, :new_hash, now() + interval '7 days', NULL, NULL)"
+                    ":old_hash, :new_hash, :new_context_raw, now() + interval '7 days', NULL, NULL)"
                 ),
-                {"old_hash": expired, "new_hash": _token_hash("unused-expired")},
+                {
+                    "old_hash": expired,
+                    "new_hash": _token_hash("unused-expired"),
+                    "new_context_raw": _context_raw(),
+                },
             ).scalar_one()
             assert status == "expired"
         finally:
-            db.rollback()
+            auth_db.rollback()
             admin_db.execute(
                 text("DELETE FROM auth_sessions WHERE token_hash = :hash"),
                 {"hash": expired},
             )
             admin_db.commit()
 
-    def test_f7_disabled_user_status(self, db, admin_db) -> None:
+    def test_f7_disabled_user_status(self, auth_db, admin_db) -> None:
         user_id = _user_id(admin_db, OWNER)
         token = _token_hash(f"stage4-disabled-{uuid.uuid4()}")
         try:
-            _set_context(db, user_id=user_id)
+            _set_context(auth_db, user_id=user_id)
             _insert_session(admin_db, user_id, token)
-            db.commit()
+            auth_db.commit()
             admin_db.execute(
                 text("UPDATE users SET is_active = false WHERE id = :user_id"),
                 {"user_id": user_id},
             )
             admin_db.commit()
 
-            status = db.execute(
+            status = auth_db.execute(
                 text(
                     "SELECT status FROM app.auth_rotate_session("
-                    ":old_hash, :new_hash, now() + interval '7 days', NULL, NULL)"
+                    ":old_hash, :new_hash, :new_context_raw, now() + interval '7 days', NULL, NULL)"
                 ),
-                {"old_hash": token, "new_hash": _token_hash("unused-disabled")},
+                {
+                    "old_hash": token,
+                    "new_hash": _token_hash("unused-disabled"),
+                    "new_context_raw": _context_raw(),
+                },
             ).scalar_one()
             assert status == "disabled"
         finally:
-            db.rollback()
+            auth_db.rollback()
             admin_db.execute(
                 text("UPDATE users SET is_active = true WHERE id = :user_id"),
                 {"user_id": user_id},
@@ -252,34 +286,172 @@ class TestStage4aSessionFunctions:
             )
             admin_db.commit()
 
-    def test_f8_revokes_without_identity_context(self, db, admin_db) -> None:
+    def test_f8_revokes_without_identity_context(self, auth_db, admin_db) -> None:
         user_id = _user_id(admin_db, OWNER)
         token = _token_hash(f"stage4-logout-{uuid.uuid4()}")
         try:
-            _set_context(db, user_id=user_id)
             _insert_session(admin_db, user_id, token)
-            db.commit()
+            auth_db.commit()
 
             # F8 is the only session writer that must work with no user context.
-            db.execute(text("SELECT set_config('app.current_user_id', '', true)"))
-            revoked = db.execute(
+            auth_db.execute(text("SELECT set_config('app.current_user_id', '', true)"))
+            revoked = auth_db.execute(
                 text("SELECT app.auth_revoke_session(:hash)"), {"hash": token}
             ).scalar_one()
             assert revoked is True
-            db.commit()
+            auth_db.commit()
 
-            again = db.execute(
+            again = auth_db.execute(
                 text("SELECT app.auth_revoke_session(:hash)"), {"hash": token}
             ).scalar_one()
             assert again is False
-            db.rollback()
+            auth_db.rollback()
         finally:
-            db.rollback()
+            auth_db.rollback()
             admin_db.execute(
                 text("DELETE FROM auth_sessions WHERE token_hash = :hash"),
                 {"hash": token},
             )
             admin_db.commit()
+
+
+class TestStage4aN7bRuntimeAuthRotateSessionExecuteRemoved:
+    """N7b (IR-12): the runtime principal must not EXECUTE app.auth_rotate_session (F7).
+
+    The rotation primitive is part of the account-takeover design boundary and
+    must be reachable only through the dedicated authentication credential; the
+    runtime credential must receive SQLSTATE ``42501`` instead.
+    """
+
+    def test_runtime_cannot_execute_auth_rotate_session(self, db) -> None:
+        with pytest.raises(DBAPIError) as exc:
+            db.execute(
+                text(
+                    "SELECT user_id, status, session_id, new_context_raw "
+                    "FROM app.auth_rotate_session("
+                    ":old_hash, :new_hash, :new_context_raw, "
+                    "now() + interval '7 days', NULL, NULL)"
+                ),
+                {
+                    "old_hash": "a" * 64,
+                    "new_hash": _token_hash(f"n7b-{uuid.uuid4()}"),
+                    "new_context_raw": _context_raw(),
+                },
+            )
+        assert getattr(exc.value.orig, "sqlstate", None) == "42501", str(exc.value)
+        db.rollback()
+
+    def test_auth_principal_can_execute_auth_rotate_session(self, auth_db, admin_db) -> None:
+        user_id = _user_id(admin_db, OWNER)
+        old_hash = _token_hash(f"n7b-auth-old-{uuid.uuid4()}")
+        new_hash = _token_hash(f"n7b-auth-new-{uuid.uuid4()}")
+        new_context_raw = _context_raw()
+        _insert_session(admin_db, user_id, old_hash)
+        row = (
+            auth_db.execute(
+                text(
+                    "SELECT user_id, status, session_id, new_context_raw "
+                    "FROM app.auth_rotate_session("
+                    ":old_hash, :new_hash, :new_context_raw, "
+                    "now() + interval '7 days', NULL, NULL)"
+                ),
+                {
+                    "old_hash": old_hash,
+                    "new_hash": new_hash,
+                    "new_context_raw": new_context_raw,
+                },
+            )
+            .mappings()
+            .one()
+        )
+        assert row["status"] == "ok"
+        assert row["user_id"] == user_id
+        auth_db.rollback()
+        admin_db.execute(
+            text("DELETE FROM auth_sessions WHERE token_hash = ANY(:hashes)"),
+            {"hashes": [old_hash, new_hash]},
+        )
+        admin_db.commit()
+
+
+class TestStage4aN7cAuthLifecycleExecuteBoundary:
+    """N7c (IR-12): the runtime principal must not EXECUTE the auth lifecycle functions.
+
+    F2 ``app.auth_record_login``, F7 ``app.auth_rotate_session``, F8
+    ``app.auth_revoke_session`` and F9 ``app.auth_create_session`` belong to the
+    authentication security boundary. After N7b/N7c the runtime (and app)
+    principals receive SQLSTATE ``42501``; the dedicated ``clinicflow_auth``
+    credential remains the only approved executor.
+    """
+
+    def test_runtime_cannot_execute_auth_record_login(self, db) -> None:
+        with pytest.raises(DBAPIError) as exc:
+            db.execute(
+                text("SELECT app.auth_record_login(:user_id)"),
+                {"user_id": uuid.uuid4()},
+            )
+        assert getattr(exc.value.orig, "sqlstate", None) == "42501", str(exc.value)
+        db.rollback()
+
+    def test_runtime_cannot_execute_auth_revoke_session(self, db) -> None:
+        with pytest.raises(DBAPIError) as exc:
+            db.execute(
+                text("SELECT app.auth_revoke_session(:token_hash)"),
+                {"token_hash": _token_hash(f"n7c-{uuid.uuid4()}")},
+            )
+        assert getattr(exc.value.orig, "sqlstate", None) == "42501", str(exc.value)
+        db.rollback()
+
+    def test_runtime_cannot_execute_auth_create_session(self, db) -> None:
+        with pytest.raises(DBAPIError) as exc:
+            db.execute(
+                text(
+                    "SELECT session_id, context_raw FROM app.auth_create_session("
+                    ":user_id, :token_hash, :context_raw, :password_hash, "
+                    "now() + interval '7 days', NULL, NULL)"
+                ),
+                {
+                    "user_id": uuid.uuid4(),
+                    "token_hash": _token_hash(f"n7c-{uuid.uuid4()}"),
+                    "context_raw": _context_raw(),
+                    "password_hash": "x" * 60,
+                },
+            )
+        assert getattr(exc.value.orig, "sqlstate", None) == "42501", str(exc.value)
+        db.rollback()
+
+    def test_runtime_cannot_execute_auth_rotate_session(self, db) -> None:
+        with pytest.raises(DBAPIError) as exc:
+            db.execute(
+                text(
+                    "SELECT user_id, status, session_id, new_context_raw "
+                    "FROM app.auth_rotate_session("
+                    ":old_hash, :new_hash, :new_context_raw, "
+                    "now() + interval '7 days', NULL, NULL)"
+                ),
+                {
+                    "old_hash": "a" * 64,
+                    "new_hash": _token_hash(f"n7c-{uuid.uuid4()}"),
+                    "new_context_raw": _context_raw(),
+                },
+            )
+        assert getattr(exc.value.orig, "sqlstate", None) == "42501", str(exc.value)
+        db.rollback()
+
+    def test_auth_principal_can_execute_auth_lifecycle_functions(self, auth_db, admin_db) -> None:
+        user_id = _user_id(admin_db, OWNER)
+
+        auth_db.execute(text("SELECT app.auth_record_login(:user_id)"), {"user_id": user_id})
+        auth_db.commit()
+
+        token = _token_hash(f"n7c-auth-{uuid.uuid4()}")
+        _insert_session(admin_db, user_id, token)
+        auth_db.commit()
+        revoked = auth_db.execute(
+            text("SELECT app.auth_revoke_session(:hash)"), {"hash": token}
+        ).scalar_one()
+        assert revoked is True
+        auth_db.rollback()
 
 
 class TestStage4aPublicFunctions:
@@ -327,12 +499,14 @@ class TestStage4aPlatformFunctions:
         assert db.execute(text("SELECT app.is_platform_admin()")).scalar_one() is False
         platform_id = _user_id(admin_db, PLATFORM)
         _set_context(db, user_id=platform_id)
+        conftest.establish_trusted_context(db, admin_db, platform_id)
         assert db.execute(text("SELECT app.is_platform_admin()")).scalar_one() is True
         db.rollback()
 
     def test_f12_derives_identity_from_context(self, platform_db, admin_db) -> None:
         owner_id = _user_id(admin_db, OWNER)
         _set_context(platform_db, user_id=owner_id)
+        conftest.establish_trusted_context(platform_db, admin_db, owner_id)
         with pytest.raises(DBAPIError) as exc:
             platform_db.execute(text("SELECT app.assert_platform_admin()"))
         assert getattr(exc.value.orig, "sqlstate", None) == "42501"
@@ -340,12 +514,14 @@ class TestStage4aPlatformFunctions:
 
         platform_id = _user_id(admin_db, PLATFORM)
         _set_context(platform_db, user_id=platform_id)
+        conftest.establish_trusted_context(platform_db, admin_db, platform_id)
         platform_db.execute(text("SELECT app.assert_platform_admin()"))
         platform_db.rollback()
 
     def test_f13_f14_are_empty_for_non_admins(self, platform_db, admin_db) -> None:
         owner_id = _user_id(admin_db, OWNER)
         _set_context(platform_db, user_id=owner_id)
+        conftest.establish_trusted_context(platform_db, admin_db, owner_id)
         assert platform_db.execute(
             text("SELECT * FROM app.platform_clinic_overview(now() - interval '30 days')")
         ).fetchall() == []
@@ -359,6 +535,7 @@ class TestStage4aPlatformFunctions:
     ) -> None:
         platform_id = _user_id(admin_db, PLATFORM)
         _set_context(platform_db, user_id=platform_id)
+        conftest.establish_trusted_context(platform_db, admin_db, platform_id)
 
         clinics = platform_db.execute(
             text("SELECT * FROM app.platform_clinic_overview(now() - interval '30 days')")
@@ -379,6 +556,7 @@ class TestStage4aPlatformFunctions:
         platform_id = _user_id(admin_db, PLATFORM)
         lakeside_id = _clinic_id(admin_db, "lakeside")
         _set_context(platform_db, user_id=platform_id)
+        conftest.establish_trusted_context(platform_db, admin_db, platform_id)
 
         try:
             row = platform_db.execute(
@@ -408,6 +586,7 @@ class TestStage4aPlatformFunctions:
         finally:
             platform_db.rollback()
             _set_context(platform_db, user_id=platform_id)
+            conftest.establish_trusted_context(platform_db, admin_db, platform_id)
             platform_db.execute(
                 text(
                     "SELECT * FROM app.platform_set_clinic_status("
@@ -422,6 +601,7 @@ class TestStage4aPlatformFunctions:
         owner_id = _user_id(admin_db, OWNER)
         lakeside_id = _clinic_id(admin_db, "lakeside")
         _set_context(platform_db, user_id=owner_id)
+        conftest.establish_trusted_context(platform_db, admin_db, owner_id)
         rows = platform_db.execute(
             text(
                 "SELECT * FROM app.platform_set_clinic_status("
@@ -560,10 +740,10 @@ class TestStage4aMigrationLifecycleAndForceProbe:
             conn.execute(f'DROP DATABASE IF EXISTS "{PROBE_DB}" WITH (FORCE)')
             conn.execute(f'CREATE DATABASE "{PROBE_DB}"')
 
-        admin_engine = create_engine(admin_url, future=True)
-        runtime_engine = create_engine(runtime_url, future=True)
-        platform_engine = create_engine(platform_url, future=True)
-        auth_engine = create_engine(auth_url, future=True)
+        admin_engine = create_engine(admin_url, future=True, hide_parameters=True)
+        runtime_engine = create_engine(runtime_url, future=True, hide_parameters=True)
+        platform_engine = create_engine(platform_url, future=True, hide_parameters=True)
+        auth_engine = create_engine(auth_url, future=True, hide_parameters=True)
         AdminSession = sessionmaker(bind=admin_engine, future=True)
 
         original_migration_url = settings.database_migration_url

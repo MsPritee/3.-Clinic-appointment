@@ -4,8 +4,13 @@ These tests run against the real disposable database and prove:
 
 * ``clinicflow_auth`` has the approved least-privilege attributes, no
   memberships, no table/column privileges, ``USAGE`` on schema ``app`` only,
-  and ``EXECUTE`` only on F1 ``auth_credential_for_login(text)``;
-* the runtime credential cannot execute F1 but keeps F2, F7 and F8;
+  and ``EXECUTE`` on the approved authentication functions F1
+  ``auth_credential_for_login(text)``, F2 ``auth_record_login(uuid)``, F7
+  ``auth_rotate_session(text, text, timestamptz, text, text)`` and F8
+  ``auth_revoke_session(text)`` (Phase 1 N7b moved rotation and Phase 1 N7c
+  moved the remaining lifecycle functions to the authentication credential);
+* the runtime credential cannot execute F1, F2, F7 or F8 directly (F9 was moved
+  to the authentication credential in Phase 0.6);
 * the authentication credential cannot read clinic tables or call platform
   functions, and the platform credential remains separate;
 * login succeeds with the required user/membership/clinic response, invalid
@@ -33,7 +38,7 @@ PLATFORM = "platform@clinicflow.dev"
 
 OTHER_PRIVILEGED_FUNCTIONS = (
     "app.auth_record_login(uuid)",
-    "app.auth_rotate_session(text, text, timestamptz, text, text)",
+    "app.auth_rotate_session(text, text, text, timestamptz, text, text)",
     "app.auth_revoke_session(text)",
     "app.public_active_clinic_by_slug(text)",
     "app.public_clinic_directory()",
@@ -67,9 +72,7 @@ def _expect_permission_denied(exc: DBAPIError) -> None:
 
 
 class TestAuthRoleSurface:
-    def test_role_attributes_are_least_privilege(
-        self, admin_db: Session, auth_role: str
-    ) -> None:
+    def test_role_attributes_are_least_privilege(self, admin_db: Session, auth_role: str) -> None:
         row = admin_db.execute(
             text(
                 """
@@ -95,75 +98,109 @@ class TestAuthRoleSurface:
         ).scalar_one()
         assert memberships == 0
 
-        assert admin_db.execute(
-            text("SELECT pg_has_role(:role, 'clinicflow_app', 'MEMBER')"),
-            {"role": auth_role},
-        ).scalar_one() is False
-        assert admin_db.execute(
-            text("SELECT pg_has_role('clinicflow_app', :role, 'MEMBER')"),
-            {"role": auth_role},
-        ).scalar_one() is False
+        assert (
+            admin_db.execute(
+                text("SELECT pg_has_role(:role, 'clinicflow_app', 'MEMBER')"),
+                {"role": auth_role},
+            ).scalar_one()
+            is False
+        )
+        assert (
+            admin_db.execute(
+                text("SELECT pg_has_role('clinicflow_app', :role, 'MEMBER')"),
+                {"role": auth_role},
+            ).scalar_one()
+            is False
+        )
 
-    def test_schema_surface_is_usage_only(
-        self, admin_db: Session, auth_role: str
-    ) -> None:
-        assert admin_db.execute(
-            text("SELECT has_schema_privilege(:role, 'app', 'USAGE')"),
-            {"role": auth_role},
-        ).scalar_one() is True
-        assert admin_db.execute(
-            text("SELECT has_schema_privilege(:role, 'app', 'CREATE')"),
-            {"role": auth_role},
-        ).scalar_one() is False
+    def test_schema_surface_is_usage_only(self, admin_db: Session, auth_role: str) -> None:
+        assert (
+            admin_db.execute(
+                text("SELECT has_schema_privilege(:role, 'app', 'USAGE')"),
+                {"role": auth_role},
+            ).scalar_one()
+            is True
+        )
+        assert (
+            admin_db.execute(
+                text("SELECT has_schema_privilege(:role, 'app', 'CREATE')"),
+                {"role": auth_role},
+            ).scalar_one()
+            is False
+        )
 
     def test_only_f1_is_executable(
         self, admin_db: Session, auth_role: str, runtime_role: str, platform_role: str
     ) -> None:
-        assert admin_db.execute(
-            text("SELECT has_function_privilege(:role, :fn, 'EXECUTE')"),
-            {"role": auth_role, "fn": "app.auth_credential_for_login(text)"},
-        ).scalar_one() is True
+        assert (
+            admin_db.execute(
+                text("SELECT has_function_privilege(:role, :fn, 'EXECUTE')"),
+                {"role": auth_role, "fn": "app.auth_credential_for_login(text)"},
+            ).scalar_one()
+            is True
+        )
 
         # F1 is now auth-only: neither the runtime nor the platform credential
         # may execute it.
         for other in (runtime_role, platform_role):
-            assert admin_db.execute(
-                text("SELECT has_function_privilege(:role, :fn, 'EXECUTE')"),
-                {"role": other, "fn": "app.auth_credential_for_login(text)"},
-            ).scalar_one() is False
+            assert (
+                admin_db.execute(
+                    text("SELECT has_function_privilege(:role, :fn, 'EXECUTE')"),
+                    {"role": other, "fn": "app.auth_credential_for_login(text)"},
+                ).scalar_one()
+                is False
+            )
 
         for signature in OTHER_PRIVILEGED_FUNCTIONS:
-            assert admin_db.execute(
-                text("SELECT has_function_privilege(:role, :fn, 'EXECUTE')"),
-                {"role": auth_role, "fn": signature},
-            ).scalar_one() is False, f"{auth_role} must not execute {signature}"
-
-        # The rest of the login lifecycle deliberately stays on the runtime
-        # credential.
-        for signature in (
-            "app.auth_record_login(uuid)",
-            "app.auth_rotate_session(text, text, timestamptz, text, text)",
-            "app.auth_revoke_session(text)",
-        ):
-            assert admin_db.execute(
-                text("SELECT has_function_privilege('clinicflow_app', :fn, 'EXECUTE')"),
-                {"fn": signature},
-            ).scalar_one() is True, f"clinicflow_app lost {signature}"
+            is_auth_lifecycle = not signature.startswith(
+                (
+                    "app.public_",
+                    "app.platform_",
+                    "app.is_platform_admin",
+                    "app.assert_platform_admin",
+                )
+            )
+            if is_auth_lifecycle:
+                # Phase 1 N7b / N7c: F2 (record login), F7 (rotate session) and
+                # F8 (revoke session) EXECUTE is authorized for the dedicated
+                # authentication credential (clinicflow_auth) only; the runtime
+                # and app principals must not execute them (design O2).
+                assert (
+                    admin_db.execute(
+                        text("SELECT has_function_privilege(:role, :fn, 'EXECUTE')"),
+                        {"role": auth_role, "fn": signature},
+                    ).scalar_one()
+                    is True
+                ), f"{auth_role} must execute {signature}"
+                for denied_role in ("clinicflow_app", runtime_role, platform_role, "public"):
+                    assert (
+                        admin_db.execute(
+                            text("SELECT has_function_privilege(:role, :fn, 'EXECUTE')"),
+                            {"role": denied_role, "fn": signature},
+                        ).scalar_one()
+                        is False
+                    ), f"{denied_role} must not execute {signature}"
+            else:
+                # Public and platform functions stay outside the authentication
+                # credential surface; only the approved principals may call them.
+                assert (
+                    admin_db.execute(
+                        text("SELECT has_function_privilege(:role, :fn, 'EXECUTE')"),
+                        {"role": auth_role, "fn": signature},
+                    ).scalar_one()
+                    is False
+                ), f"{auth_role} must not execute {signature}"
 
     def test_role_has_no_table_or_column_privileges(
         self, admin_db: Session, auth_role: str
     ) -> None:
         table_grants = admin_db.execute(
-            text(
-                "SELECT count(*) FROM information_schema.role_table_grants "
-                "WHERE grantee = :role"
-            ),
+            text("SELECT count(*) FROM information_schema.role_table_grants WHERE grantee = :role"),
             {"role": auth_role},
         ).scalar_one()
         column_grants = admin_db.execute(
             text(
-                "SELECT count(*) FROM information_schema.role_column_grants "
-                "WHERE grantee = :role"
+                "SELECT count(*) FROM information_schema.role_column_grants WHERE grantee = :role"
             ),
             {"role": auth_role},
         ).scalar_one()
@@ -185,34 +222,42 @@ class TestAuthCredentialBehaviour:
         db.rollback()
 
     def test_auth_can_execute_f1_only(self, auth_db: Session) -> None:
-        row = auth_db.execute(
-            text(
-                "SELECT user_id, password_hash, is_active, is_verified "
-                "FROM app.auth_credential_for_login(:email)"
-            ),
-            {"email": OWNER},
-        ).mappings().one()
+        row = (
+            auth_db.execute(
+                text(
+                    "SELECT user_id, password_hash, is_active, is_verified "
+                    "FROM app.auth_credential_for_login(:email)"
+                ),
+                {"email": OWNER},
+            )
+            .mappings()
+            .one()
+        )
         assert row["is_active"] is True
         assert row["password_hash"] != conftest.PASSWORD
         auth_db.rollback()
 
+        # Phase 1 N7c: the authentication credential may execute the approved
+        # auth lifecycle functions (F2 record login, F8 revoke session); it must
+        # not touch clinic tables or platform functions directly.
+        auth_db.execute(
+            text("SELECT app.auth_record_login(:user_id)"),
+            {"user_id": str(uuid.uuid4())},
+        )
+        auth_db.rollback()
+
+        auth_db.execute(
+            text("SELECT app.auth_revoke_session(:token)"),
+            {"token": "c" * 64},
+        )
+        auth_db.rollback()
+
         for statement in (
-            "SELECT app.auth_record_login(:user_id)",
-            "SELECT * FROM app.auth_rotate_session(:old, :new, now(), NULL, NULL)",
-            "SELECT app.auth_revoke_session(:token)",
             "SELECT app.is_platform_admin()",
             "SELECT * FROM app.platform_clinic_overview(now() - interval '30 days')",
         ):
             with pytest.raises(DBAPIError) as exc:
-                auth_db.execute(
-                    text(statement),
-                    {
-                        "user_id": str(uuid.uuid4()),
-                        "old": "a" * 64,
-                        "new": "b" * 64,
-                        "token": "c" * 64,
-                    },
-                )
+                auth_db.execute(text(statement))
             _expect_permission_denied(exc)
             auth_db.rollback()
 
@@ -233,21 +278,22 @@ class TestAuthCredentialBehaviour:
     def test_platform_credential_remains_separate(
         self, platform_db: Session, auth_db: Session, admin_db: Session
     ) -> None:
-        _set_context(platform_db, _user_id(admin_db, PLATFORM))
-        assert platform_db.execute(
-            text(
-                "SELECT count(*) FROM app.platform_clinic_overview("
-                "now() - interval '30 days')"
-            )
-        ).scalar_one() >= 2
+        platform_id = _user_id(admin_db, PLATFORM)
+        _set_context(platform_db, platform_id)
+        conftest.establish_trusted_context(platform_db, admin_db, platform_id)
+        assert (
+            platform_db.execute(
+                text(
+                    "SELECT count(*) FROM app.platform_clinic_overview(now() - interval '30 days')"
+                )
+            ).scalar_one()
+            >= 2
+        )
         platform_db.rollback()
 
         with pytest.raises(DBAPIError) as exc:
             auth_db.execute(
-                text(
-                    "SELECT * FROM app.platform_clinic_overview("
-                    "now() - interval '30 days')"
-                )
+                text("SELECT * FROM app.platform_clinic_overview(now() - interval '30 days')")
             )
         _expect_permission_denied(exc)
         auth_db.rollback()
@@ -316,15 +362,11 @@ class TestLoginLifecycle:
         assert me.json()["user"]["email"] == OWNER
         assert me.json()["clinics"]
 
-        patients = client.get(
-            f"{conftest.clinic_base(owner)}/patients", headers=owner["headers"]
-        )
+        patients = client.get(f"{conftest.clinic_base(owner)}/patients", headers=owner["headers"])
         assert patients.status_code == 200, patients.text
         assert patients.json()["items"]
 
-    def test_missing_auth_dsn_fails_closed(
-        self, client, owner: dict, monkeypatch
-    ) -> None:
+    def test_missing_auth_dsn_fails_closed(self, client, owner: dict, monkeypatch) -> None:
         monkeypatch.setattr(settings, "database_auth_url", "")
         db_session.reset_auth_engine()
         try:

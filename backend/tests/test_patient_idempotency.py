@@ -21,7 +21,7 @@ from app.services.idempotency import (
     patient_key,
     user_scope,
 )
-from tests.conftest import clinic_base
+from tests.conftest import clinic_base, login
 
 
 def _clinic_id(identity: dict, slug: str = "sunrise") -> str:
@@ -132,35 +132,40 @@ def test_different_keys_create_independent_patients(client: TestClient, owner: d
 
 
 def test_same_key_is_isolated_between_clinics(
-    client: TestClient, owner: dict, lakeside_owner: dict, admin_db, db
+    client: TestClient, owner: dict, admin_db, db
 ):
-    sunrise_id = _clinic_id(owner, "sunrise")
-    lakeside_id = _clinic_id(lakeside_owner, "lakeside")
-    caller_key = f"shared-{uuid.uuid4()}"
-    sunrise_payload = _patient_payload(name="Sunrise Idempotent")
-    lakeside_payload = _patient_payload(name="Lakeside Idempotent")
+    from fastapi.testclient import TestClient as _TC
+    from app.main import app
 
-    sunrise = client.post(
-        f"{clinic_base(owner, 'sunrise')}/patients",
-        headers=_headers(owner, caller_key),
-        json=sunrise_payload,
-    )
-    lakeside = client.post(
-        f"{clinic_base(lakeside_owner, 'lakeside')}/patients",
-        headers=_headers(lakeside_owner, caller_key),
-        json=lakeside_payload,
-    )
+    with _TC(app) as lakeside_client:
+        lakeside_owner = login(lakeside_client, "owner@lakeside.demo")
+        sunrise_id = _clinic_id(owner, "sunrise")
+        lakeside_id = _clinic_id(lakeside_owner, "lakeside")
+        caller_key = f"shared-{uuid.uuid4()}"
+        sunrise_payload = _patient_payload(name="Sunrise Idempotent")
+        lakeside_payload = _patient_payload(name="Lakeside Idempotent")
 
-    assert sunrise.status_code == 201, sunrise.text
-    assert lakeside.status_code == 201, lakeside.text
-    assert sunrise.json()["id"] != lakeside.json()["id"]
+        sunrise = client.post(
+            f"{clinic_base(owner, 'sunrise')}/patients",
+            headers=_headers(owner, caller_key),
+            json=sunrise_payload,
+        )
+        lakeside = lakeside_client.post(
+            f"{clinic_base(lakeside_owner, 'lakeside')}/patients",
+            headers=_headers(lakeside_owner, caller_key),
+            json=lakeside_payload,
+        )
 
-    # Replaying in Lakeside must return the Lakeside record, never Sunrise's.
-    lakeside_replay = client.post(
-        f"{clinic_base(lakeside_owner, 'lakeside')}/patients",
-        headers=_headers(lakeside_owner, caller_key),
-        json=lakeside_payload,
-    )
+        assert sunrise.status_code == 201, sunrise.text
+        assert lakeside.status_code == 201, lakeside.text
+        assert sunrise.json()["id"] != lakeside.json()["id"]
+
+        # Replaying in Lakeside must return the Lakeside record, never Sunrise's.
+        lakeside_replay = lakeside_client.post(
+            f"{clinic_base(lakeside_owner, 'lakeside')}/patients",
+            headers=_headers(lakeside_owner, caller_key),
+            json=lakeside_payload,
+        )
     assert lakeside_replay.status_code == 201, lakeside_replay.text
     assert lakeside_replay.json()["id"] == lakeside.json()["id"]
 
@@ -201,8 +206,11 @@ def test_same_key_is_isolated_between_clinics(
 
 
 def test_same_key_is_isolated_between_users(
-    client: TestClient, owner: dict, reception: dict, admin_db
+    client: TestClient, owner: dict, admin_db
 ):
+    from fastapi.testclient import TestClient as _TC
+    from app.main import app
+
     base = clinic_base(owner)
     caller_key = f"per-user-{uuid.uuid4()}"
     owner_payload = _patient_payload(name="Owner Keyed")
@@ -211,9 +219,12 @@ def test_same_key_is_isolated_between_users(
     owner_response = client.post(
         f"{base}/patients", headers=_headers(owner, caller_key), json=owner_payload
     )
-    reception_response = client.post(
-        f"{base}/patients", headers=_headers(reception, caller_key), json=reception_payload
-    )
+
+    with _TC(app) as reception_client:
+        reception = login(reception_client, "reception@sunrise.demo")
+        reception_response = reception_client.post(
+            f"{base}/patients", headers=_headers(reception, caller_key), json=reception_payload
+        )
 
     assert owner_response.status_code == 201, owner_response.text
     assert reception_response.status_code == 201, reception_response.text
@@ -276,6 +287,7 @@ def test_concurrent_same_key_creates_one_patient(owner: dict, admin_db):
     def submit() -> None:
         try:
             with TestClient(app) as local_client:
+                local_client.cookies.set("cf_ctx", owner["cf_ctx"])
                 barrier.wait(timeout=10)
                 responses.append(
                     local_client.post(f"{base}/patients", headers=headers, json=payload)

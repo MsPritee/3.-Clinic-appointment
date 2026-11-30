@@ -187,7 +187,12 @@ def generate_slots(
     blocked = [
         (ex.starts_at, ex.ends_at)
         for ex in exceptions
-        if ex.exception_type in {ScheduleExceptionType.leave, ScheduleExceptionType.closed}
+        if ex.exception_type in {
+            ScheduleExceptionType.leave,
+            ScheduleExceptionType.closed,
+            ScheduleExceptionType.delay,
+            ScheduleExceptionType.temporarily_unavailable,
+        }
     ]
     extra = [ex for ex in exceptions if ex.exception_type == ScheduleExceptionType.extra]
 

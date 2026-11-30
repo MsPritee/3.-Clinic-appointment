@@ -20,6 +20,7 @@ docs/security/SR02_IMPLEMENTATION_DECISION_BRIEF.md §3.4.7 / B4 / acceptance N8
 """
 
 import hashlib
+import secrets
 import uuid
 from datetime import timedelta
 
@@ -33,7 +34,7 @@ from app.core.security import hash_token, utcnow
 from tests import conftest
 
 OWNER = "owner@sunrise.demo"
-SESSION_FUNCTION = "app.auth_create_session(uuid, text, timestamptz, text, text)"
+SESSION_FUNCTION = "app.auth_create_session(uuid, text, text, text, timestamptz, text, text)"
 SESSION_TABLE = "public.auth_sessions"
 EXPIRY_BOUND = timedelta(days=90)
 APP_ROLE = "clinicflow_app"
@@ -84,21 +85,39 @@ def _auth_create_session(
     expires_at,
     user_agent: str | None = None,
     ip: str | None = None,
+    admin_db: Session | None = None,
+    password_hash: str | None = None,
+    context_raw: str | None = None,
 ) -> uuid.UUID:
-    session_id = auth_db.execute(
+    if context_raw is None:
+        context_raw = secrets.token_urlsafe(32)
+    if password_hash is None and admin_db is not None:
+        try:
+            password_hash = admin_db.execute(
+                text("SELECT password_hash FROM users WHERE id = :uid"), {"uid": user_id}
+            ).scalar_one()
+        except Exception:  # noqa: BLE001
+            password_hash = "x" * 60
+    if password_hash is None:
+        password_hash = "x" * 60
+    row = auth_db.execute(
         text(
-            "SELECT app.auth_create_session(:user_id, :token_hash, :expires_at, :user_agent, :ip)"
+            "SELECT session_id, context_raw FROM app.auth_create_session("
+            ":user_id, :token_hash, :context_raw, :password_hash, "
+            ":expires_at, :user_agent, :ip)"
         ),
         {
             "user_id": user_id,
             "token_hash": token_hash,
+            "context_raw": context_raw,
+            "password_hash": password_hash,
             "expires_at": expires_at,
             "user_agent": user_agent,
             "ip": ip,
         },
-    ).scalar_one()
+    ).mappings().one()
     auth_db.commit()
-    return uuid.UUID(str(session_id))
+    return uuid.UUID(str(row["session_id"]))
 
 
 class TestAuthCreateSessionPrivilegeSurface:
@@ -117,7 +136,9 @@ class TestAuthCreateSessionPrivilegeSurface:
         owner, security_definer, proconfig = row
         assert owner == "clinicflow_definer"
         assert security_definer is True
-        assert proconfig is not None and "search_path=pg_catalog, public" in proconfig
+        assert proconfig is not None and any(
+            "search_path=pg_catalog, public" in str(item) for item in proconfig
+        )
 
     def test_function_execute_is_exclusive_to_auth(
         self,
@@ -184,13 +205,30 @@ class TestRuntimeSessionCreationRemoved:
         db.rollback()
 
 
+class TestN7aRuntimeSessionReadRemoved:
+    """N7a (IR-12): the runtime principal must not read auth_sessions directly."""
+
+    def test_runtime_must_not_hold_select_on_auth_sessions(self, admin_db: Session) -> None:
+        for role in (APP_ROLE, RUNTIME_ROLE):
+            assert _has_table_privilege(admin_db, role, SESSION_TABLE, "SELECT") is False, (
+                f"{role} must not hold SELECT on auth_sessions (N7a -> 42501)"
+            )
+
+    def test_runtime_direct_select_is_denied(self, db: Session) -> None:
+        with pytest.raises(DBAPIError) as exc:
+            db.execute(text(f"SELECT count(*) FROM {SESSION_TABLE}"))
+        _expect_permission_denied(exc)
+        db.rollback()
+
+
 class TestAuthCreateSessionBehaviour:
     def test_creates_session_for_active_user(self, auth_db: Session, admin_db: Session) -> None:
         user_id = _user_id(admin_db)
         raw_token = f"sr02-phase06-{uuid.uuid4().hex}"
         token_hash = hash_token(raw_token)
         session_id = _auth_create_session(
-            auth_db, user_id, token_hash, utcnow() + timedelta(days=7), "pytest-sr02-phase06"
+            auth_db, user_id, token_hash, utcnow() + timedelta(days=7), "pytest-sr02-phase06",
+            admin_db=admin_db,
         )
 
         row = (
@@ -235,6 +273,7 @@ class TestAuthCreateSessionBehaviour:
                 user_id,
                 hash_token(f"sr02-phase06-inactive-{uuid.uuid4().hex}"),
                 utcnow() + timedelta(days=7),
+                admin_db=admin_db,
             )
         auth_db.rollback()
 
@@ -251,6 +290,7 @@ class TestAuthCreateSessionBehaviour:
                 _user_id(admin_db),
                 None,
                 utcnow() + timedelta(days=7),
+                admin_db=admin_db,
             )
         assert getattr(exc.value.orig, "sqlstate", None) == "22023", str(exc.value)
         auth_db.rollback()
@@ -267,6 +307,7 @@ class TestAuthCreateSessionBehaviour:
                     user_id,
                     hash_token(f"sr02-phase06-expiry-{uuid.uuid4().hex}"),
                     expires_at,
+                    admin_db=admin_db,
                 )
             assert getattr(exc.value.orig, "sqlstate", None) == "22023", str(exc.value)
             auth_db.rollback()

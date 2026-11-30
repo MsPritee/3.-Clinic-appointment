@@ -185,28 +185,31 @@ class TestCallerFlagIsNotAuthorization:
 
 
 class TestLegitimateFlowsStillWork:
-    def test_f2_definer_updates_last_login(
-        self, db: Session, admin_db: Session
-    ) -> None:
+    def test_f2_definer_updates_last_login(self, auth_db: Session, admin_db: Session) -> None:
         user_id = _user_id(admin_db)
-        _set_context(db, user_id)
+        _set_context(auth_db, user_id)
 
         # Even with the legacy flag set, F2 succeeds because it runs as the
         # reviewed definer and only touches last_login_at.
-        _set_flag(db)
-        db.execute(text("SELECT app.auth_record_login(:user_id)"), {"user_id": user_id})
+        _set_flag(auth_db)
+        auth_db.execute(text("SELECT app.auth_record_login(:user_id)"), {"user_id": user_id})
+        auth_db.commit()
 
-        value = db.execute(
+        value = admin_db.execute(
             text("SELECT last_login_at FROM users WHERE id = :user_id"),
             {"user_id": user_id},
         ).scalar_one()
         assert value is not None
-        db.rollback()
+        auth_db.rollback()
 
-    def test_authenticate_records_login(self, db: Session) -> None:
-        user = authenticate(db, OWNER, conftest.PASSWORD)
-        assert user.email == OWNER
-        assert user.last_login_at is not None
+    def test_authenticate_records_login(self, db: Session, admin_db: Session) -> None:
+        identity = authenticate(db, OWNER, conftest.PASSWORD)
+        row = admin_db.execute(
+            text("SELECT email, last_login_at FROM users WHERE id = :u"),
+            {"u": identity.user_id},
+        ).mappings().one()
+        assert row["email"] == OWNER
+        assert row["last_login_at"] is not None
         db.rollback()
 
     def test_ordinary_profile_update_still_works(
@@ -275,8 +278,9 @@ class TestGuardCatalog:
     def test_credentials_keep_their_users_privileges(
         self, admin_db: Session, auth_role: str, platform_role: str
     ) -> None:
-        # Ordinary runtime updates need table UPDATE; the trigger enforces the
-        # protected columns. The auth and platform credentials must not gain it.
+        # OD-10/F25: runtime keeps UPDATE on users for non-protected profile
+        # fields; protected columns are guarded by the trigger. Auth and platform
+        # credentials must not gain UPDATE.
         assert admin_db.execute(
             text("SELECT has_table_privilege('clinicflow_app', 'public.users', 'UPDATE')")
         ).scalar_one() is True

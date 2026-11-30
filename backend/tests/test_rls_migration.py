@@ -342,9 +342,15 @@ class TestStage4aDefinerContract:
             "platform_stats",
             "platform_set_clinic_status",
         }
-        # SR-02 Phase 0.3: the password-hash oracle is executable only by the
-        # dedicated authentication credential.
-        auth_only = {"auth_credential_for_login"}
+        # SR-02 Phase 0.3: the password-hash oracle and the auth-lifecycle
+        # primitives are executable only by the dedicated authentication
+        # credential (N7I/F25 made record/rotate/revoke auth-only).
+        auth_only = {
+            "auth_credential_for_login",
+            "auth_record_login",
+            "auth_rotate_session",
+            "auth_revoke_session",
+        }
         rows = db.execute(
             text(
                 """
@@ -578,23 +584,31 @@ class TestRLSSecurityModel:
     """Test the RLS security model enforcement."""
 
     def test_policies_target_clinicflow_app(self, db: Session) -> None:
-        """Verify that every RLS policy is scoped to the restricted app role."""
+        """Verify that RLS policies are scoped to approved restricted roles."""
         rows = db.execute(
             text("""
-                SELECT policyname, roles::text
+                SELECT policyname, tablename, roles::text
                 FROM pg_policies
                 WHERE schemaname = 'public'
             """)
         ).fetchall()
 
         assert rows, "RLS policies should exist"
+        # AF-14: the only non-tenant policies are the two reviewed, role-scoped
+        # central authentication outbox policies. Everything else stays scoped
+        # to clinicflow_app.
+        approved_role_scoped = {
+            ("auth_worker_outbox_select", "notification_outbox", "{clinicflow_auth_worker}"),
+            ("auth_worker_outbox_update", "notification_outbox", "{clinicflow_auth_worker}"),
+        }
         offenders = {
             name: roles
-            for name, roles in rows
+            for name, table, roles in rows
             if {role.strip() for role in roles.strip("{}").split(",") if role.strip()}
             != {"clinicflow_app"}
+            and (name, table, roles) not in approved_role_scoped
         }
-        assert not offenders, f"Policies must target only clinicflow_app: {offenders}"
+        assert not offenders, f"Policies must target only approved roles: {offenders}"
 
     @pytest.mark.xfail(
         strict=True,

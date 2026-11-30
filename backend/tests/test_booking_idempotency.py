@@ -9,10 +9,12 @@ import uuid
 from datetime import date, timedelta
 
 import pytest
+from fastapi.testclient import TestClient
 from sqlalchemy import text
 
+from app.main import app
 from app.services.booking import _booking_idempotency_key
-from tests.conftest import clinic_base
+from tests.conftest import clinic_base, login
 
 
 def _slot_context(client, identity, *, slug: str = "sunrise", offset_days: int) -> dict:
@@ -174,44 +176,46 @@ def test_public_booking_replay_is_idempotent(client, admin_db):
 
 
 def test_booking_idempotency_is_isolated_between_clinics(
-    client, owner, lakeside_owner, admin_db, db
+    client, owner, admin_db, db
 ):
-    sunrise = _slot_context(client, owner, offset_days=51)
-    lakeside = _slot_context(
-        client, lakeside_owner, slug="lakeside", offset_days=51
-    )
-    key = f"shared-{uuid.uuid4()}"
+    from fastapi.testclient import TestClient
 
-    sunrise_booking = _book(sunrise, slot_index=0, patient_index=0, key=key)
-    assert sunrise_booking.status_code == 201, sunrise_booking.text
-    lakeside_booking = _book(lakeside, slot_index=0, patient_index=0, key=key)
-    assert lakeside_booking.status_code == 201, lakeside_booking.text
+    with TestClient(app) as lakeside_client:
+        lakeside_owner = login(lakeside_client, "owner@lakeside.demo")
+        sunrise = _slot_context(client, owner, offset_days=51)
+        lakeside = _slot_context(lakeside_client, lakeside_owner, slug="lakeside", offset_days=51)
+        key = f"shared-{uuid.uuid4()}"
 
-    sunrise_appointment = sunrise_booking.json()
-    lakeside_appointment = lakeside_booking.json()
-    assert sunrise_appointment["id"] != lakeside_appointment["id"]
-    assert sunrise_appointment["clinic_id"] == sunrise["clinic_id"]
-    assert lakeside_appointment["clinic_id"] == lakeside["clinic_id"]
+        sunrise_booking = _book(sunrise, slot_index=0, patient_index=0, key=key)
+        assert sunrise_booking.status_code == 201, sunrise_booking.text
+        lakeside_booking = _book(lakeside, slot_index=0, patient_index=0, key=key)
+        assert lakeside_booking.status_code == 201, lakeside_booking.text
 
-    stored_key = _booking_idempotency_key(key)
-    scopes = admin_db.execute(
-        text("SELECT scope FROM idempotency_keys WHERE key = :key ORDER BY scope"),
-        {"key": stored_key},
-    ).scalars().all()
-    assert set(scopes) == {
-        f"clinic:{sunrise['clinic_id']}",
-        f"clinic:{lakeside['clinic_id']}",
-    }
+        sunrise_appointment = sunrise_booking.json()
+        lakeside_appointment = lakeside_booking.json()
+        assert sunrise_appointment["id"] != lakeside_appointment["id"]
+        assert sunrise_appointment["clinic_id"] == sunrise["clinic_id"]
+        assert lakeside_appointment["clinic_id"] == lakeside["clinic_id"]
 
-    # The runtime role sees only the row matching its clinic GUC.
-    db.execute(text(f"SET LOCAL app.current_clinic_id = '{sunrise['clinic_id']}'"))
-    sunrise_visible = db.execute(
-        text("SELECT scope FROM idempotency_keys WHERE key = :key"), {"key": stored_key}
-    ).scalars().all()
-    assert sunrise_visible == [f"clinic:{sunrise['clinic_id']}"]
+        stored_key = _booking_idempotency_key(key)
+        scopes = admin_db.execute(
+            text("SELECT scope FROM idempotency_keys WHERE key = :key ORDER BY scope"),
+            {"key": stored_key},
+        ).scalars().all()
+        assert set(scopes) == {
+            f"clinic:{sunrise['clinic_id']}",
+            f"clinic:{lakeside['clinic_id']}",
+        }
 
-    db.execute(text(f"SET LOCAL app.current_clinic_id = '{lakeside['clinic_id']}'"))
-    lakeside_visible = db.execute(
-        text("SELECT scope FROM idempotency_keys WHERE key = :key"), {"key": stored_key}
-    ).scalars().all()
-    assert lakeside_visible == [f"clinic:{lakeside['clinic_id']}"]
+        # The runtime role sees only the row matching its clinic GUC.
+        db.execute(text(f"SET LOCAL app.current_clinic_id = '{sunrise['clinic_id']}'"))
+        sunrise_visible = db.execute(
+            text("SELECT scope FROM idempotency_keys WHERE key = :key"), {"key": stored_key}
+        ).scalars().all()
+        assert sunrise_visible == [f"clinic:{sunrise['clinic_id']}"]
+
+        db.execute(text(f"SET LOCAL app.current_clinic_id = '{lakeside['clinic_id']}'"))
+        lakeside_visible = db.execute(
+            text("SELECT scope FROM idempotency_keys WHERE key = :key"), {"key": stored_key}
+        ).scalars().all()
+        assert lakeside_visible == [f"clinic:{lakeside['clinic_id']}"]

@@ -3,6 +3,7 @@ from datetime import date, datetime, time
 
 from pydantic import BaseModel, Field, model_validator
 
+from app.models.enums import CoordinationStatus
 from app.schemas.common import ORMModel
 
 
@@ -61,6 +62,15 @@ class ExceptionOut(ORMModel):
     ends_at: datetime
     exception_type: str
     reason: str | None
+    # Milestone 4 operational metadata; optional for legacy callers.
+    status: str = "active"
+    delay_minutes: int | None = None
+    category: str | None = None
+    note: str | None = None
+    return_unknown: bool = False
+    resolved_at: datetime | None = None
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
 
 
 class ExceptionCreate(BaseModel):
@@ -76,3 +86,101 @@ class ExceptionCreate(BaseModel):
         if self.ends_at <= self.starts_at:
             raise ValueError("End must be after start")
         return self
+
+
+# --- Milestone 4: doctor operational availability -------------------------
+
+
+class DelayCreate(BaseModel):
+    duration_minutes: int = Field(gt=0)
+    category: str | None = Field(default=None, max_length=60)
+    note: str | None = Field(default=None, max_length=1000)
+    # Staff may specify a doctor explicitly; a doctor's own id is always derived
+    # from the trusted context and any mismatch is rejected by the service.
+    doctor_id: uuid.UUID | None = None
+
+
+class UnavailableCreate(BaseModel):
+    starts_at: datetime | None = None
+    estimated_return_at: datetime | None = None
+    return_unknown: bool = False
+    category: str | None = Field(default=None, max_length=60)
+    note: str | None = Field(default=None, max_length=1000)
+    doctor_id: uuid.UUID | None = None
+
+
+class RestoreRequest(BaseModel):
+    note: str | None = Field(default=None, max_length=1000)
+    doctor_id: uuid.UUID | None = None
+
+
+class AvailabilityImpactOut(BaseModel):
+    id: uuid.UUID
+    appointment_id: uuid.UUID
+    appointment_reference: str | None = None
+    patient_name: str | None = None
+    original_start_at: datetime
+    estimated_start_at: datetime | None = None
+    rescheduled_start_at: datetime | None = None
+    appointment_status: str
+    coordination_status: CoordinationStatus
+    coordination_note: str | None = None
+    patient_notified: bool = False
+    timezone: str
+    link: str
+
+
+class DoctorAvailabilityOut(BaseModel):
+    doctor_id: uuid.UUID
+    doctor_name: str
+    status: str
+    active_exception: ExceptionOut | None = None
+    upcoming: list[AvailabilityImpactOut] = []
+    history: list[ExceptionOut] = []
+    affected_count: int = 0
+    timezone: str
+
+
+class StaffAvailabilityOut(BaseModel):
+    doctor_id: uuid.UUID
+    doctor_name: str
+    status: str
+    active_exception: ExceptionOut | None = None
+    affected_count: int = 0
+    next_estimated_start_at: datetime | None = None
+
+
+class StaffAvailabilityList(BaseModel):
+    items: list[StaffAvailabilityOut]
+    timezone: str
+
+
+class ImpactList(BaseModel):
+    items: list[AvailabilityImpactOut]
+    total: int
+    timezone: str
+
+
+class CoordinationUpdate(BaseModel):
+    coordination_status: CoordinationStatus
+    note: str | None = Field(default=None, max_length=1000)
+
+
+class PatientImpactOut(BaseModel):
+    id: uuid.UUID
+    appointment_id: uuid.UUID
+    appointment_reference: str | None = None
+    doctor_name: str | None = None
+    service_name: str | None = None
+    original_start_at: datetime
+    estimated_start_at: datetime | None = None
+    rescheduled_start_at: datetime | None = None
+    appointment_status: str
+    timing_label: str
+    timezone: str
+    link: str
+
+
+class PatientImpactList(BaseModel):
+    items: list[PatientImpactOut]
+    timezone: str

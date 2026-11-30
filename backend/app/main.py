@@ -9,7 +9,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import JSONResponse
 
-from app.api.router import api_router
+from app.api.router import api_router, api_v2_router
 from app.core.config import settings
 from app.core.correlation import CorrelationMiddleware
 from app.core.errors import AppError
@@ -24,6 +24,7 @@ def create_app() -> FastAPI:
     # Settings constructor already enforces this; the explicit call keeps the
     # startup contract visible and testable at the application boundary.
     settings.validate_startup_secret()
+    settings.validate_pooling_mode()
     configure_logging(settings.environment)
     application = FastAPI(
         title="ClinicFlow API",
@@ -144,7 +145,27 @@ def create_app() -> FastAPI:
 
     @application.exception_handler(Exception)
     async def unhandled_handler(request: Request, exc: Exception) -> JSONResponse:
-        logger.exception("unhandled error")
+        # IR-10 / O7: log diagnostics only. Database errors can embed the SQL
+        # statement and driver messages, so neither ``str(exc)`` nor a
+        # traceback (``exc_info``) is emitted here. The correlation id links the
+        # sanitized record to the request.
+        logger.error(
+            "unhandled error type=%s method=%s path=%s status=%s code=%s correlation_id=%s",
+            type(exc).__name__,
+            request.method,
+            request.url.path,
+            500,
+            "INTERNAL_ERROR",
+            getattr(request.state, "correlation_id", None),
+            extra={
+                "error_type": type(exc).__name__,
+                "method": request.method,
+                "path": request.url.path,
+                "status_code": 500,
+                "code": "INTERNAL_ERROR",
+                "correlation_id": getattr(request.state, "correlation_id", None),
+            },
+        )
         return JSONResponse(
             status_code=500,
             content={
@@ -161,6 +182,7 @@ def create_app() -> FastAPI:
         return {"name": "ClinicFlow API", "docs": "/docs", "health": "/api/v1/health"}
 
     application.include_router(api_router)
+    application.include_router(api_v2_router)
     return application
 
 

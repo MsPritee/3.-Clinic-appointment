@@ -45,6 +45,38 @@ class ScheduleExceptionType(StrEnum):
     leave = "leave"
     closed = "closed"
     extra = "extra"
+    delay = "delay"
+    temporarily_unavailable = "temporarily_unavailable"
+
+
+ACTIVE_DOCTOR_EXCEPTION_TYPES = (
+    ScheduleExceptionType.delay,
+    ScheduleExceptionType.temporarily_unavailable,
+)
+
+
+class AvailabilityStatus(StrEnum):
+    available = "available"
+    delayed = "delayed"
+    temporarily_unavailable = "temporarily_unavailable"
+
+
+class ExceptionStatus(StrEnum):
+    active = "active"
+    resolved = "resolved"
+
+
+class CoordinationStatus(StrEnum):
+    pending = "pending"
+    contacted = "contacted"
+    rescheduled = "rescheduled"
+    complete = "complete"
+
+
+class NotificationDeliveryStatus(StrEnum):
+    pending = "pending"
+    delivered = "delivered"
+    failed = "failed"
 
 
 class QueueStatus(StrEnum):
@@ -94,6 +126,10 @@ class NotificationType(StrEnum):
     payment_received = "payment_received"
     queue_called = "queue_called"
     system = "system"
+    doctor_delayed = "doctor_delayed"
+    doctor_unavailable = "doctor_unavailable"
+    availability_restored = "availability_restored"
+    appointment_needs_attention = "appointment_needs_attention"
 
 
 class AuthTokenPurpose(StrEnum):
