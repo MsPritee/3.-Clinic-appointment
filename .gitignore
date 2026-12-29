@@ -34,3 +34,11 @@ dev_mail/
 .idea/
 .DS_Store
 Thumbs.db
+
+# Disposable debug/probe artifacts (Phase 1.1)
+backend/_probe_n7o.py
+backend/_err.txt
+backend/_rc4.txt
+
+# Local Compose environment (Phase 1.2)
+/.env
