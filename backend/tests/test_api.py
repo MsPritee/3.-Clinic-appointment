@@ -1,4 +1,7 @@
+import uuid
 from datetime import date, timedelta
+
+from sqlalchemy import text
 
 from tests.conftest import clinic_base
 
@@ -416,3 +419,59 @@ def test_reports_and_dashboard(client, owner):
     branches = client.get(f"{base}/branches", headers=headers)
     assert branches.status_code == 200
     assert len(branches.json()) >= 2
+
+
+def test_patient_create_with_gender(client, reception, admin_db):
+    headers, base = reception["headers"], clinic_base(reception)
+    suffix = uuid.uuid4().hex[:10]
+    payload = {
+        "full_name": f"Gender Create Patient {suffix}",
+        "phone": f"+9196{uuid.uuid4().int % 10**8:08d}",
+        "email": f"gender-create-{suffix}@example.com",
+        "gender": "female",
+    }
+    created = client.post(f"{base}/patients", headers=headers, json=payload)
+    assert created.status_code == 201, created.text
+    body = created.json()
+    assert body["gender"] == "female"
+    assert body["full_name"] == payload["full_name"]
+    assert body["phone"] == payload["phone"]
+
+    persisted = admin_db.execute(
+        text("SELECT gender FROM patients WHERE id = :patient_id"),
+        {"patient_id": body["id"]},
+    ).scalar_one()
+    assert str(persisted) == "female"
+
+    fetched = client.get(f"{base}/patients/{body['id']}", headers=headers)
+    assert fetched.status_code == 200, fetched.text
+    assert fetched.json()["gender"] == "female"
+
+
+def test_patient_update_with_gender(client, reception):
+    headers, base = reception["headers"], clinic_base(reception)
+    suffix = uuid.uuid4().hex[:10]
+    created = client.post(
+        f"{base}/patients",
+        headers=headers,
+        json={
+            "full_name": f"Gender Update Patient {suffix}",
+            "phone": f"+9195{uuid.uuid4().int % 10**8:08d}",
+        },
+    )
+    assert created.status_code == 201, created.text
+    patient_id = created.json()["id"]
+    assert created.json()["gender"] is None
+
+    for gender in ("other", "male"):
+        updated = client.patch(
+            f"{base}/patients/{patient_id}",
+            headers=headers,
+            json={"gender": gender},
+        )
+        assert updated.status_code == 200, updated.text
+        assert updated.json()["gender"] == gender
+
+    fetched = client.get(f"{base}/patients/{patient_id}", headers=headers)
+    assert fetched.status_code == 200, fetched.text
+    assert fetched.json()["gender"] == "male"

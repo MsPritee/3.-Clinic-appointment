@@ -85,7 +85,7 @@ def create_patient(
         phone=normalize_phone(phone),
         email=email.strip().lower() if email else None,
         date_of_birth=date_of_birth,
-        gender=gender,
+        gender=Gender(gender) if gender is not None else None,
         address=address,
     )
     db.add(patient)
