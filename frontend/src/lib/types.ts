@@ -209,6 +209,19 @@ export interface Appointment {
   queue: QueueMini | null
 }
 
+export interface PublicBookingConfirmation {
+  reference: string
+  status: string
+  start_at: string
+  end_at: string
+  timezone: string
+  fee_minor: number
+  currency: string
+  doctor_name: string
+  service_name: string
+  clinic_name: string
+}
+
 export interface StatusHistory {
   id: string
   from_status: string | null

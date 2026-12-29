@@ -1,8 +1,8 @@
 """Phase 1 — additive v2 public booking confirmation contract.
 
 Verifies that the minimal response replaces PII/invoice/queue exposure for the
-new contract while the legacy v1 response and the shared booking engine remain
-unchanged. These tests require the disposable DB on 127.0.0.1:55432.
+public booking contract (shared by v1 and v2) while the shared booking engine
+remains unchanged. These tests require the disposable DB on 127.0.0.1:55432.
 """
 
 import threading
@@ -88,21 +88,37 @@ def test_v2_booking_returns_minimal_confirmation_only(client):
         assert forbidden not in body
 
 
-def test_v2_booking_persists_same_booking_as_legacy_contract(client):
+def test_v2_booking_persists_same_booking_as_legacy_contract(client, admin_db):
     clinic, doctor, service_id, slot = _slot(client)
     key = f"v2-compat-{uuid.uuid4()}"
     payload = _payload(doctor, service_id, slot, key=key)
     v2 = client.post("/api/v2/public/clinics/sunrise/book", json=payload)
     assert v2.status_code == 201, v2.text
-    # Legacy v1 replay with the same key returns the same persisted booking and
-    # still includes the full AppointmentOut contract.
+    # v1 with the same key replays the same persisted booking and returns the
+    # same minimal confirmation contract as v2.
     v1 = client.post("/api/v1/public/clinics/sunrise/book", json=payload)
     assert v1.status_code == 201, v1.text
     legacy = v1.json()
     assert legacy["reference"] == v2.json()["reference"]
-    assert legacy["id"] and legacy["clinic_id"]
-    assert legacy["patient"] and legacy["invoice"]
+    assert set(legacy) == MINIMAL_FIELDS
+    assert legacy == v2.json()
+    persisted = admin_db.execute(
+        text(
+            """
+            SELECT a.id, a.clinic_id, a.patient_id, p.full_name, i.id AS invoice_id
+            FROM appointments a
+            JOIN patients p ON p.id = a.patient_id AND p.clinic_id = a.clinic_id
+            LEFT JOIN invoices i ON i.appointment_id = a.id AND i.clinic_id = a.clinic_id
+            WHERE a.clinic_id = :clinic_id AND a.reference = :reference
+            """
+        ),
+        {"clinic_id": clinic["id"], "reference": legacy["reference"]},
+    ).mappings().one()
+    assert persisted["id"] and str(persisted["clinic_id"]) == clinic["id"]
+    assert persisted["patient_id"] and persisted["full_name"] == payload["patient_name"]
+    assert persisted["invoice_id"]
     assert "patient" not in v2.json()
+    assert "patient" not in legacy and "invoice" not in legacy
 
 
 def test_v2_booking_replay_keeps_same_reference(client):

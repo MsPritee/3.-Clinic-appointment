@@ -16,6 +16,19 @@ from app.main import app
 from app.services.booking import _booking_idempotency_key
 from tests.conftest import clinic_base, login
 
+MINIMAL_BOOKING_FIELDS = {
+    "reference",
+    "status",
+    "start_at",
+    "end_at",
+    "timezone",
+    "fee_minor",
+    "currency",
+    "doctor_name",
+    "service_name",
+    "clinic_name",
+}
+
 
 def _slot_context(client, identity, *, slug: str = "sunrise", offset_days: int) -> dict:
     """Return a bookable slot plus its catalog context near ``offset_days``."""
@@ -161,7 +174,29 @@ def test_public_booking_replay_is_idempotent(client, admin_db):
     assert replay.status_code == 201, replay.text
 
     appointment = first.json()
-    assert replay.json()["id"] == appointment["id"]
+    assert set(appointment) == MINIMAL_BOOKING_FIELDS
+    assert set(replay.json()) == MINIMAL_BOOKING_FIELDS
+    assert replay.json() == appointment
+    assert replay.json()["reference"] == appointment["reference"]
+    persisted = admin_db.execute(
+        text(
+            """
+            SELECT id, patient_id FROM appointments
+            WHERE clinic_id = :clinic_id AND reference = :reference
+            """
+        ),
+        {"clinic_id": clinic["id"], "reference": appointment["reference"]},
+    ).mappings().one()
+    replay_persisted = admin_db.execute(
+        text(
+            """
+            SELECT id, patient_id FROM appointments
+            WHERE clinic_id = :clinic_id AND reference = :reference
+            """
+        ),
+        {"clinic_id": clinic["id"], "reference": replay.json()["reference"]},
+    ).mappings().one()
+    assert replay_persisted["id"] == persisted["id"]
     count = admin_db.execute(
         text(
             """
@@ -170,7 +205,7 @@ def test_public_booking_replay_is_idempotent(client, admin_db):
               AND start_at = CAST(:start_at AS timestamptz)
             """
         ),
-        {"patient_id": appointment["patient"]["id"], "start_at": appointment["start_at"]},
+        {"patient_id": persisted["patient_id"], "start_at": appointment["start_at"]},
     ).scalar_one()
     assert count == 1, "public replay must not create a second appointment"
 

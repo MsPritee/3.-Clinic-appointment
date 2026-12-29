@@ -142,7 +142,21 @@ def _get_first_slot(client: TestClient, slug: str):
     return clinic_data, doctor, service_id, slots[0]
 
 
-def _book_public(client: TestClient, slug: str, *, label: str):
+MINIMAL_BOOKING_FIELDS = {
+    "reference",
+    "status",
+    "start_at",
+    "end_at",
+    "timezone",
+    "fee_minor",
+    "currency",
+    "doctor_name",
+    "service_name",
+    "clinic_name",
+}
+
+
+def _book_public(client: TestClient, slug: str, *, label: str, admin_db):
     clinic, doctor, service_id, slot = _get_first_slot(client, slug)
     payload = {
         "doctor_id": doctor["id"],
@@ -155,7 +169,25 @@ def _book_public(client: TestClient, slug: str, *, label: str):
     }
     resp = client.post(f"/api/v1/public/clinics/{slug}/book", json=payload)
     assert resp.status_code == 201, resp.text
-    return clinic, resp.json(), payload
+    body = resp.json()
+    assert set(body) == MINIMAL_BOOKING_FIELDS
+    persisted = admin_db.execute(
+        text(
+            "SELECT id, clinic_id FROM appointments "
+            "WHERE clinic_id = :clinic_id AND reference = :reference"
+        ),
+        {"clinic_id": clinic["id"], "reference": body["reference"]},
+    ).mappings().one()
+    assert str(persisted["clinic_id"]) == clinic["id"]
+    return (
+        clinic,
+        {
+            **body,
+            "id": str(persisted["id"]),
+            "clinic_id": str(persisted["clinic_id"]),
+        },
+        payload,
+    )
 
 
 def _find_sunrise_queue_entry_for_appointment(admin_db, appointment_id: str):
@@ -256,11 +288,15 @@ class TestPublicMultiClinicDiscovery:
             for item in listing:
                 assert forbidden_keys.isdisjoint(item.keys()), item.keys()
 
-    def test_public_booking_establishes_selected_tenant_and_isolated_to_clinic_a(self):
+    def test_public_booking_establishes_selected_tenant_and_isolated_to_clinic_a(self, admin_db):
         # Book Clinic A (Sunrise) and Clinic B (Lakeside) separately.
         with _new_client() as anon_a, _new_client() as anon_b:
-            sunrise_clinic, sunrise_appt, _ = _book_public(anon_a, "sunrise", label="a")
-            lakeside_clinic, lakeside_appt, _ = _book_public(anon_b, "lakeside", label="b")
+            sunrise_clinic, sunrise_appt, _ = _book_public(
+                anon_a, "sunrise", label="a", admin_db=admin_db
+            )
+            lakeside_clinic, lakeside_appt, _ = _book_public(
+                anon_b, "lakeside", label="b", admin_db=admin_db
+            )
 
         assert sunrise_appt["clinic_id"] == sunrise_clinic["id"]
         assert lakeside_appt["clinic_id"] == lakeside_clinic["id"]
@@ -315,8 +351,8 @@ class TestStaffTenantIsolation:
     def contexts(self, admin_db):
         # Create fresh appointments in each clinic (separate anonymous clients).
         with _new_client() as anon_a, _new_client() as anon_b:
-            _, a_appt, _ = _book_public(anon_a, "sunrise", label="staff-a")
-            _, b_appt, _ = _book_public(anon_b, "lakeside", label="staff-b")
+            _, a_appt, _ = _book_public(anon_a, "sunrise", label="staff-a", admin_db=admin_db)
+            _, b_appt, _ = _book_public(anon_b, "lakeside", label="staff-b", admin_db=admin_db)
 
         # Collect resource IDs from each clinic using separate authorized clients.
         with _new_client() as a_admin_c, _new_client() as b_admin_c, _new_client() as a_rec_c, _new_client() as b_rec_c:
@@ -504,14 +540,14 @@ class TestStaffTenantIsolation:
 
 
 class TestTenantIdentifierManipulation:
-    def test_path_clinic_id_cannot_be_overridden_by_body_or_query(self):
+    def test_path_clinic_id_cannot_be_overridden_by_body_or_query(self, admin_db):
         # Staff from Sunrise attempts access to Lakeside path while also sending
         # misleading identifiers in query/body where accepted. Tenant context is
         # path+membership validated; body/query must not grant cross-clinic access.
         with _new_client() as a_admin_c, _new_client() as b_admin_c, _new_client() as anon_b:
             a_admin = login(a_admin_c, "owner@sunrise.demo")
             b_admin = login(b_admin_c, "owner@lakeside.demo")
-            _, b_appt, _ = _book_public(anon_b, "lakeside", label="manip")
+            _, b_appt, _ = _book_public(anon_b, "lakeside", label="manip", admin_db=admin_db)
             a_cid = _clinic_id(a_admin, "sunrise")
             b_cid = _clinic_id(b_admin, "lakeside")
 

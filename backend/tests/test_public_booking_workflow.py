@@ -8,9 +8,23 @@ from datetime import date, timedelta
 
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import text
 
 from app.main import app
 from tests.conftest import clinic_base, login
+
+MINIMAL_FIELDS = {
+    "reference",
+    "status",
+    "start_at",
+    "end_at",
+    "timezone",
+    "fee_minor",
+    "currency",
+    "doctor_name",
+    "service_name",
+    "clinic_name",
+}
 
 
 def _first_slot(client, slug="sunrise"):
@@ -33,7 +47,7 @@ def _first_slot(client, slug="sunrise"):
     return clinic, doctor, service_id, slots[0]
 
 
-def test_public_booking_creates_persistent_appointment_with_reference(client):
+def test_public_booking_creates_persistent_appointment_with_reference(client, admin_db):
     clinic, doctor, service_id, slot = _first_slot(client)
     key = f"wf-{uuid.uuid4()}"
     payload = {
@@ -48,16 +62,95 @@ def test_public_booking_creates_persistent_appointment_with_reference(client):
     response = client.post(f"/api/v1/public/clinics/sunrise/book", json=payload)
     assert response.status_code == 201, response.text
     appointment = response.json()
+    assert set(appointment) == MINIMAL_FIELDS
     assert appointment["reference"].startswith("APT-")
     assert appointment["status"] == "confirmed"
-    assert appointment["source"] == "online"
-    assert appointment["doctor"]["display_name"] == doctor["display_name"]
+    assert appointment["doctor_name"] == doctor["display_name"]
+    persisted = admin_db.execute(
+        text(
+            "SELECT id, source FROM appointments "
+            "WHERE clinic_id = :clinic_id AND reference = :reference"
+        ),
+        {"clinic_id": clinic["id"], "reference": appointment["reference"]},
+    ).mappings().one()
+    assert persisted["source"] == "online"
 
     # Duplicate submission returns the same appointment.
     replay = client.post(f"/api/v1/public/clinics/sunrise/book", json=payload)
     assert replay.status_code == 201, replay.text
-    assert replay.json()["id"] == appointment["id"]
+    assert set(replay.json()) == MINIMAL_FIELDS
+    assert replay.json() == appointment
     assert replay.json()["reference"] == appointment["reference"]
+    replay_ids = admin_db.execute(
+        text(
+            "SELECT id FROM appointments WHERE clinic_id = :clinic_id AND reference = :reference"
+        ),
+        {"clinic_id": clinic["id"], "reference": replay.json()["reference"]},
+    ).scalars().all()
+    assert replay_ids == [persisted["id"]]
+
+
+def test_public_booking_with_another_patients_phone_leaks_no_pii(client, reception):
+    (
+        "Booking with another patient's phone returns only minimal confirmation, "
+        "on create and replay."
+    )
+    suffix = uuid.uuid4().hex[:10]
+    victim_name = f"Synthetic Victim {suffix}"
+    victim_phone = f"+9197{uuid.uuid4().int % 10**8:08d}"
+    victim_email = f"victim-{suffix}@example.com"
+    victim_dob = "1992-03-14"
+    created = client.post(
+        f"{clinic_base(reception)}/patients",
+        headers=reception["headers"],
+        json={
+            "full_name": victim_name,
+            "phone": victim_phone,
+            "email": victim_email,
+            "date_of_birth": victim_dob,
+            "gender": "female",
+        },
+    )
+    assert created.status_code == 201, created.text
+    victim = created.json()
+    assert victim["full_name"] == victim_name
+    assert victim["phone"] == victim_phone
+    assert victim["email"] == victim_email
+    assert victim["date_of_birth"] == victim_dob
+
+    with TestClient(app) as anon:
+        _, doctor, service_id, slot = _first_slot(anon)
+        typed_name = f"Caller Typed Name {suffix}"
+        payload = {
+            "doctor_id": doctor["id"],
+            "service_id": service_id,
+            "start_at": slot["start_at"],
+            "patient_name": typed_name,
+            "phone": victim_phone,
+            "idempotency_key": f"p2-phone-{uuid.uuid4()}",
+        }
+        response = anon.post("/api/v1/public/clinics/sunrise/book", json=payload)
+        assert response.status_code == 201, response.text
+        body = response.json()
+        assert set(body) == MINIMAL_FIELDS
+
+        replay = anon.post("/api/v1/public/clinics/sunrise/book", json=payload)
+        assert replay.status_code == 201, replay.text
+        assert set(replay.json()) == MINIMAL_FIELDS
+        assert replay.json() == body
+        assert replay.json()["reference"] == body["reference"]
+
+        forbidden_pii = (
+            victim_name,
+            victim_email,
+            victim_phone,
+            victim_phone.lstrip("+"),
+            victim_dob,
+            victim["id"],
+        )
+        for raw_body in (response.text, replay.text):
+            for pii in forbidden_pii:
+                assert pii not in raw_body
 
 
 def test_public_booking_visible_to_receptionist(client):

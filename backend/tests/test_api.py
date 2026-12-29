@@ -5,6 +5,19 @@ from sqlalchemy import text
 
 from tests.conftest import clinic_base
 
+MINIMAL_BOOKING_FIELDS = {
+    "reference",
+    "status",
+    "start_at",
+    "end_at",
+    "timezone",
+    "fee_minor",
+    "currency",
+    "doctor_name",
+    "service_name",
+    "clinic_name",
+}
+
 
 def _catalog(client, base, headers):
     services = client.get(f"{base}/services", headers=headers).json()
@@ -258,7 +271,7 @@ def test_walk_in_is_queued(client, reception):
     assert payload["queue"]["status"] == "waiting"
 
 
-def test_public_booking(client):
+def test_public_booking(client, admin_db):
     clinic = client.get("/api/v1/public/clinics/sunrise").json()
     doctor = clinic["doctors"][0]
     service_id = doctor["service_ids"][0]
@@ -287,12 +300,37 @@ def test_public_booking(client):
     booked = client.post("/api/v1/public/clinics/sunrise/book", json=payload)
     assert booked.status_code == 201, booked.text
     body = booked.json()
-    assert body["source"] == "online"
-    assert body["patient"]["full_name"] == "Public Booking Tester"
+    assert set(body) == MINIMAL_BOOKING_FIELDS
+    assert body["doctor_name"] == doctor["display_name"]
+    persisted = admin_db.execute(
+        text(
+            """
+            SELECT a.id, a.source, p.full_name, p.phone, p.email
+            FROM appointments a
+            JOIN patients p ON p.id = a.patient_id AND p.clinic_id = a.clinic_id
+            WHERE a.clinic_id = :clinic_id AND a.reference = :reference
+            """
+        ),
+        {"clinic_id": clinic["id"], "reference": body["reference"]},
+    ).mappings().one()
+    assert persisted["source"] == "online"
+    assert persisted["full_name"] == "Public Booking Tester"
+    assert persisted["phone"] == payload["phone"]
+    assert persisted["email"] == payload["email"]
 
     replay = client.post("/api/v1/public/clinics/sunrise/book", json=payload)
     assert replay.status_code == 201
-    assert replay.json()["id"] == body["id"]
+    assert set(replay.json()) == MINIMAL_BOOKING_FIELDS
+    assert replay.json() == body
+    assert replay.json()["reference"] == body["reference"]
+    replay_ids = admin_db.execute(
+        text(
+            "SELECT id FROM appointments WHERE clinic_id = :clinic_id AND reference = :reference"
+        ),
+        {"clinic_id": clinic["id"], "reference": replay.json()["reference"]},
+    ).scalars().all()
+    assert len(replay_ids) == 1
+    assert replay_ids[0] == persisted["id"]
 
 
 def test_roles_and_tenant_isolation(client, owner, reception, doctor, patient, lakeside_owner):

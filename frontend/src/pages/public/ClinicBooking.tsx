@@ -30,7 +30,12 @@ import {
   todayInZone,
 } from '@/lib/format'
 import { useToast } from '@/lib/toast'
-import type { Appointment, Availability, ClinicPublic, Slot } from '@/lib/types'
+import type {
+  Availability,
+  ClinicPublic,
+  PublicBookingConfirmation,
+  Slot,
+} from '@/lib/types'
 
 type Step = 1 | 2 | 3
 
@@ -47,16 +52,15 @@ type BookingConfirmationData = {
 
 const CONFIRMATION_STORAGE_PREFIX = 'clinicflow:booking-confirmation:'
 
-function confirmationFromAppointment(appointment: Appointment): BookingConfirmationData {
+function confirmationFromConfirmation(booking: PublicBookingConfirmation): BookingConfirmationData {
   return {
-    reference: appointment.reference,
-    patientName: appointment.patient?.full_name ?? undefined,
-    doctorName: appointment.doctor.display_name,
-    startAt: appointment.start_at,
-    timezone: appointment.timezone,
-    serviceName: appointment.service.name,
-    feeMinor: appointment.fee_minor,
-    currency: appointment.currency,
+    reference: booking.reference,
+    doctorName: booking.doctor_name,
+    startAt: booking.start_at,
+    timezone: booking.timezone,
+    serviceName: booking.service_name,
+    feeMinor: booking.fee_minor,
+    currency: booking.currency,
   }
 }
 
@@ -241,18 +245,23 @@ export default function ClinicBookingPage() {
   }, [doctorId, day, today])
 
   const bookMutation = useMutation({
-    mutationFn: () =>
-      api.post<Appointment>(`/public/clinics/${slug}/book`, {
+    mutationFn: (variables: { typedName: string }) =>
+      api.post<PublicBookingConfirmation>(`/public/clinics/${slug}/book`, {
         doctor_id: doctorId,
         service_id: serviceId,
         start_at: slot?.start_at,
-        patient_name: form.name.trim(),
+        patient_name: variables.typedName,
         phone: form.phone.trim(),
         email: form.email.trim() || null,
         idempotency_key: keyRef.current,
       }),
-    onSuccess: (appointment) => {
-      const data = confirmationFromAppointment(appointment)
+    onSuccess: (confirmationResponse, variables) => {
+      const data: BookingConfirmationData = {
+        ...confirmationFromConfirmation(confirmationResponse),
+        // Show only the name typed into the form, never a name from the API,
+        // and never persist it to sessionStorage.
+        patientName: variables.typedName || undefined,
+      }
       setConfirmation(data)
       writeStoredConfirmation(slug, data)
       setFormError(null)
@@ -278,7 +287,8 @@ export default function ClinicBookingPage() {
     setFormError(null)
     setFieldErrors({})
     setApiError(null)
-    if (form.name.trim().length < 2) return setFormError('Enter your full name.')
+    const typedName = form.name.trim()
+    if (typedName.length < 2) return setFormError('Enter your full name.')
 
     const phone = form.phone.trim()
     const requiresIndianMobile = clinic?.currency === 'INR'
@@ -292,7 +302,7 @@ export default function ClinicBookingPage() {
     }
 
     submitGuardRef.current = true
-    bookMutation.mutate()
+    bookMutation.mutate({ typedName })
   }
 
   if (clinicQuery.isLoading) {

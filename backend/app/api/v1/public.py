@@ -9,7 +9,7 @@ from app.api.deps import get_anonymous_request_db
 from app.core.time import local_date
 from app.models.catalog import Doctor, DoctorService, Service
 from app.models.clinic import ClinicBranch
-from app.schemas.appointment import AppointmentOut, PublicBookingRequest
+from app.schemas.appointment import PublicBookingConfirmation, PublicBookingRequest
 from app.schemas.clinic import (
     BranchOut,
     ClinicDirectoryItem,
@@ -19,7 +19,10 @@ from app.schemas.clinic import (
 )
 from app.schemas.scheduling import AvailabilityResponse
 from app.services.availability import clinic_settings, generate_slots
-from app.services.public_bookings import create_public_booking
+from app.services.public_bookings import (
+    create_public_booking,
+    public_booking_confirmation,
+)
 from app.services.tenancy import PublicClinic, get_public_clinic
 
 router = APIRouter(prefix="/public", tags=["Public"])
@@ -161,13 +164,15 @@ def availability(
 
 @router.post(
     "/clinics/{slug}/book",
-    response_model=AppointmentOut,
+    response_model=PublicBookingConfirmation,
     status_code=status.HTTP_201_CREATED,
 )
 def book(
     slug: str,
     payload: PublicBookingRequest,
     db: Session = Depends(get_anonymous_request_db),
-) -> AppointmentOut:
-    result, _clinic = create_public_booking(db, slug, payload)
-    return result
+) -> PublicBookingConfirmation:
+    result, clinic = create_public_booking(db, slug, payload)
+    return PublicBookingConfirmation.model_validate(
+        public_booking_confirmation(result, clinic)
+    )

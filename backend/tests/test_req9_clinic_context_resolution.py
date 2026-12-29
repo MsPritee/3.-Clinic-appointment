@@ -29,6 +29,19 @@ NOT_FOUND_BODY = {
     }
 }
 
+MINIMAL_BOOKING_FIELDS = {
+    "reference",
+    "status",
+    "start_at",
+    "end_at",
+    "timezone",
+    "fee_minor",
+    "currency",
+    "doctor_name",
+    "service_name",
+    "clinic_name",
+}
+
 
 def _new_client() -> TestClient:
     return TestClient(app)
@@ -231,7 +244,7 @@ class TestInClinicRolesAndPublicBehaviorPreserved:
             q = c2.get(f"{base}/queue", headers=patient["headers"])
             assert q.status_code == 403, q.text
 
-    def test_public_directory_profiles_availability_booking_unchanged(self):
+    def test_public_directory_profiles_availability_booking_unchanged(self, admin_db):
         with _new_client() as anon:
             listing = anon.get("/api/v1/public/clinics")
             assert listing.status_code == 200, listing.text
@@ -272,4 +285,16 @@ class TestInClinicRolesAndPublicBehaviorPreserved:
                 },
             )
             assert booking.status_code == 201, booking.text
-            assert booking.json()["clinic_id"] == detail.json()["id"]
+            body = booking.json()
+            assert set(body) == MINIMAL_BOOKING_FIELDS
+            assert body["clinic_name"] == detail.json()["name"]
+            clinic_id = admin_db.execute(
+                text(
+                    """
+                    SELECT clinic_id FROM appointments
+                    WHERE clinic_id = :clinic_id AND reference = :reference
+                    """
+                ),
+                {"clinic_id": detail.json()["id"], "reference": body["reference"]},
+            ).scalar_one()
+            assert str(clinic_id) == detail.json()["id"]
