@@ -8,6 +8,7 @@ delegates to the single authoritative ``create_booking`` service.
 from sqlalchemy.orm import Session
 
 from app.core.errors import ValidationError
+from app.core.time import to_local
 from app.models.enums import AppointmentSource
 from app.schemas.appointment import AppointmentOut, PublicBookingRequest
 from app.services.booking import create_booking
@@ -51,8 +52,8 @@ def public_booking_confirmation(result: AppointmentOut, clinic: PublicClinic) ->
     return {
         "reference": result.reference,
         "status": result.status,
-        "start_at": result.start_at,
-        "end_at": result.end_at,
+        "start_at": to_local(result.start_at, result.timezone),
+        "end_at": to_local(result.end_at, result.timezone),
         "timezone": result.timezone,
         "fee_minor": result.fee_minor,
         "currency": result.currency,
